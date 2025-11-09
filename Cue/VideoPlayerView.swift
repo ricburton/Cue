@@ -170,42 +170,51 @@ struct VideoThumbnailView: View {
     let onTap: () -> Void
     
     var body: some View {
-        ZStack {
-            // Show static thumbnail first (fastest) - skip video preview for now
-            if let thumbnail = video.thumbnail {
-                // Show static thumbnail immediately
-                Image(uiImage: thumbnail)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
+        Button(action: onTap) {
+            ZStack {
+                // Show video preview if assetIdentifier is available
+                if let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) {
+                    VideoPlayerThumbnailView(
+                        assetIdentifier: assetIdentifier,
+                        size: CGSize(width: width, height: height)
+                    )
+                    .allowsHitTesting(false)
                     .frame(width: width, height: height)
                     .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            } else {
-                // Shimmer effect while loading
-                ShimmerView()
-                    .frame(width: width, height: height)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            }
-            
-            // Duration overlay in bottom right
-            VStack {
-                Spacer()
-                HStack {
+                } else if let thumbnail = video.thumbnail {
+                    // Fallback to static thumbnail
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: width, height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                } else {
+                    // Shimmer effect while loading
+                    ShimmerView()
+                        .frame(width: width, height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                }
+                
+                // Duration overlay in bottom right
+                VStack {
                     Spacer()
-                    Text(formatDuration(video.duration))
-                        .font(.caption)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.white)
-                        .padding(4)
-                        .background(Color.black.opacity(0.6))
-                        .cornerRadius(4)
-                        .padding(4)
+                    HStack {
+                        Spacer()
+                        Text(formatDuration(video.duration))
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundColor(.white)
+                            .padding(4)
+                            .background(Color.black.opacity(0.6))
+                            .cornerRadius(4)
+                            .padding(4)
+                    }
                 }
             }
+            .frame(width: width, height: height)
+            .contentShape(Rectangle())
         }
-        .frame(width: width, height: height)
-        .onTapGesture {
-            onTap()
-        }
+        .buttonStyle(PlainButtonStyle())
     }
     
     private func formatDuration(_ duration: TimeInterval) -> String {
@@ -228,7 +237,7 @@ struct CustomVideoPlayerView: UIViewRepresentable {
     
     func makeUIView(context: Context) -> PlayerView {
         let view = PlayerView()
-        view.backgroundColor = .black
+        view.backgroundColor = .clear
         view.player = player
         return view
     }
@@ -239,6 +248,7 @@ struct CustomVideoPlayerView: UIViewRepresentable {
     
     class PlayerView: UIView {
         var playerLayer: AVPlayerLayer?
+        var maskLayer: CAShapeLayer?
         var player: AVPlayer? {
             didSet {
                 if let player = player {
@@ -247,6 +257,12 @@ struct CustomVideoPlayerView: UIViewRepresentable {
                         layer.videoGravity = .resizeAspect
                         self.layer.addSublayer(layer)
                         playerLayer = layer
+                        
+                        // Create mask layer for rounded corners
+                        let mask = CAShapeLayer()
+                        mask.fillRule = .evenOdd
+                        layer.mask = mask
+                        maskLayer = mask
                     } else {
                         playerLayer?.player = player
                     }
@@ -257,6 +273,72 @@ struct CustomVideoPlayerView: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             playerLayer?.frame = bounds
+            
+            // Update mask with rounded corners
+            if let mask = maskLayer {
+                let path = UIBezierPath(roundedRect: bounds, cornerRadius: 6)
+                mask.path = path.cgPath
+            }
+            
+            // Apply rounded corners to the view layer as well
+            layer.cornerRadius = 6
+            layer.cornerCurve = .continuous
+            clipsToBounds = true
+        }
+    }
+}
+
+// Blurred background video view
+struct BlurredBackgroundVideoView: UIViewRepresentable {
+    let player: AVPlayer
+    
+    func makeUIView(context: Context) -> BlurredPlayerView {
+        let view = BlurredPlayerView()
+        view.player = player
+        return view
+    }
+    
+    func updateUIView(_ uiView: BlurredPlayerView, context: Context) {
+        uiView.player = player
+    }
+    
+    class BlurredPlayerView: UIView {
+        var playerLayer: AVPlayerLayer?
+        var blurEffectView: UIVisualEffectView?
+        var player: AVPlayer? {
+            didSet {
+                if let player = player {
+                    if playerLayer == nil {
+                        // Create player layer
+                        let layer = AVPlayerLayer(player: player)
+                        layer.videoGravity = .resizeAspectFill // Zoom in effect
+                        self.layer.addSublayer(layer)
+                        playerLayer = layer
+                        
+                        // Create blur effect
+                        let blurEffect = UIBlurEffect(style: .dark)
+                        let blurView = UIVisualEffectView(effect: blurEffect)
+                        blurView.frame = bounds
+                        blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                        addSubview(blurView)
+                        blurEffectView = blurView
+                    } else {
+                        playerLayer?.player = player
+                    }
+                }
+            }
+        }
+        
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // Scale up the video layer for zoom effect (1.5x zoom)
+            let scale: CGFloat = 1.5
+            let scaledWidth = bounds.width * scale
+            let scaledHeight = bounds.height * scale
+            let x = (bounds.width - scaledWidth) / 2
+            let y = (bounds.height - scaledHeight) / 2
+            playerLayer?.frame = CGRect(x: x, y: y, width: scaledWidth, height: scaledHeight)
+            blurEffectView?.frame = bounds
         }
     }
 }
@@ -295,13 +377,19 @@ struct VideoPlayerDetailView: View {
     }
     
     var body: some View {
-        NavigationStack {
+        ZStack {
+            // Blurred background video
+            if let player = player {
+                BlurredBackgroundVideoView(player: player)
+                    .ignoresSafeArea()
+            }
+            
             VStack(spacing: 0) {
                 ZStack {
-                    Color.black.ignoresSafeArea()
-                    
                     if let player = player {
                         CustomVideoPlayerView(player: player)
+                            .padding(12)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .ignoresSafeArea()
                     } else {
                         ProgressView()
@@ -331,7 +419,7 @@ struct VideoPlayerDetailView: View {
                                     let notchTime = Double(notchIndex * 900) // 15 minutes = 900 seconds
                                     if notchTime <= duration {
                                         Rectangle()
-                                            .fill(Color.white.opacity(0.5))
+                                            .fill(Color.white.opacity(0.35))
                                             .frame(width: 2, height: 8)
                                             .offset(x: geometry.size.width * CGFloat(notchTime / duration) - 1, y: 0)
                                     }
@@ -339,39 +427,42 @@ struct VideoPlayerDetailView: View {
                             }
                             
                             // Slider thumb - big obvious circle
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 32, height: 32)
-                                .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
-                                .offset(x: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) - 16 : -16)
-                                .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
-                                .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onChanged { value in
-                                            isDragging = true
-                                            isSeeking = true
-                                            let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
-                                            currentTime = newValue * duration
-                                        }
-                                        .onEnded { value in
-                                            let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
-                                            currentTime = newValue * duration
-                                            seekToTime(currentTime)
-                                            // Keep isDragging true until seek completes
-                                        }
-                                )
-                                .onTapGesture { location in
-                                    isSeeking = true
-                                    let newValue = max(0, min(1, Double(location.x / geometry.size.width)))
-                                    currentTime = newValue * duration
-                                    seekToTime(currentTime)
-                                }
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 32, height: 32)
+                                    .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
+                            }
+                            .frame(width: 48, height: 48)
+                            .contentShape(Circle())
+                            .offset(x: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) - 24 : -24)
+                            .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        isDragging = true
+                                        isSeeking = true
+                                        let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                        currentTime = newValue * duration
+                                    }
+                                    .onEnded { value in
+                                        let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                        currentTime = newValue * duration
+                                        seekToTime(currentTime)
+                                        // Keep isDragging true until seek completes
+                                    }
+                            )
+                            .onTapGesture { location in
+                                isSeeking = true
+                                let newValue = max(0, min(1, Double(location.x / geometry.size.width)))
+                                currentTime = newValue * duration
+                                seekToTime(currentTime)
+                            }
                         }
                     }
                     .frame(height: 44)
                     .padding(.horizontal, 20)
                 }
-                .background(Color.black)
                 
                 // Controls: Play/Pause and Skip buttons
                 HStack(spacing: 20) {
@@ -416,19 +507,21 @@ struct VideoPlayerDetailView: View {
                     }
                 }
                 .padding(.vertical, 20)
-                .background(Color.black)
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
+            
+        }
+        .ignoresSafeArea(.all)
+        .statusBar(hidden: true)
+        .gesture(
+            DragGesture(minimumDistance: 50)
+                .onEnded { value in
+                    if value.translation.height > 100 {
                         // Stop everything IMMEDIATELY - no delay
                         stopPlayerImmediately()
                         dismiss()
                     }
-                    .foregroundColor(.white)
                 }
-            }
-            .toolbarBackground(.hidden, for: .navigationBar)
+        )
             .onAppear {
                 setupAudioSession()
                 setupPlayer()
@@ -548,13 +641,12 @@ struct VideoPlayerDetailView: View {
                 updateNowPlayingInfo()
             }
         }
-    }
     
     private func stopPlayerImmediately() {
         print("Stopping player IMMEDIATELY - no delay")
         
         // Clean up player item observer FIRST (before replacing item)
-        if observerAdded, let observer = observer, let playerItem = playerItem {
+        if self.observerAdded, let observer = self.observer, let playerItem = self.playerItem {
             // Only remove if we actually added it
             playerItem.removeObserver(observer, forKeyPath: "status")
             self.observer = nil
@@ -562,7 +654,7 @@ struct VideoPlayerDetailView: View {
         }
         
         // Stop player IMMEDIATELY - synchronous, no async operations
-        if let player = player {
+        if let player = self.player {
             player.pause()
             player.rate = 0.0
             player.replaceCurrentItem(with: nil)
@@ -572,20 +664,20 @@ struct VideoPlayerDetailView: View {
         VideoPlayerManager.shared.stopCurrentPlayer()
         
         // Clean up time observer IMMEDIATELY
-        if let timeObserver = timeObserver {
-            player?.removeTimeObserver(timeObserver)
+        if let timeObserver = self.timeObserver {
+            self.player?.removeTimeObserver(timeObserver)
             self.timeObserver = nil
         }
         
         // Clean up rate observer IMMEDIATELY
-        rateObserver?.invalidate()
-        rateObserver = nil
+        self.rateObserver?.invalidate()
+        self.rateObserver = nil
         
         // Stop timers IMMEDIATELY
-        keepAliveTimer?.invalidate()
-        keepAliveTimer = nil
-        thumbnailUpdateTimer?.invalidate()
-        thumbnailUpdateTimer = nil
+        self.keepAliveTimer?.invalidate()
+        self.keepAliveTimer = nil
+        self.thumbnailUpdateTimer?.invalidate()
+        self.thumbnailUpdateTimer = nil
         
         // Clean up remote command center IMMEDIATELY
         let commandCenter = MPRemoteCommandCenter.shared()
@@ -599,8 +691,8 @@ struct VideoPlayerDetailView: View {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         
         // Reset state
-        wasPlayingBeforeBackground = false
-        userPausedFromLockScreen = false
+        self.wasPlayingBeforeBackground = false
+        self.userPausedFromLockScreen = false
     }
     
     private func setupAudioSession() {

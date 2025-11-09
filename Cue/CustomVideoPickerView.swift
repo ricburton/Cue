@@ -114,7 +114,8 @@ struct VideoPickerThumbnailView: View {
                 // Thumbnail
                 Group {
                     if let assetIdentifier = video.assetIdentifier {
-                        VideoPlayerThumbnailView(assetIdentifier: assetIdentifier, size: size)
+                        VideoPlayerThumbnailView(assetIdentifier: assetIdentifier, size: CGSize(width: size, height: size))
+                            .allowsHitTesting(false)
                             .frame(width: size, height: size)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     } else if let thumbnail = video.thumbnail {
