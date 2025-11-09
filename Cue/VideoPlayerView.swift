@@ -1,0 +1,1296 @@
+//
+//  VideoPlayerView.swift
+//  Cue
+//
+//  Created by Richard Burton on 11/8/25.
+//
+
+import SwiftUI
+import PhotosUI
+import AVKit
+import Photos
+import AVFoundation
+import MediaPlayer
+
+// Shared player manager to ensure only one video plays at a time
+class VideoPlayerManager {
+    static let shared = VideoPlayerManager()
+    
+    private var currentPlayer: AVPlayer?
+    
+    private init() {}
+    
+    func setCurrentPlayer(_ player: AVPlayer?) {
+        // Stop previous player if exists
+        if let previousPlayer = currentPlayer, previousPlayer !== player {
+            previousPlayer.pause()
+            previousPlayer.replaceCurrentItem(with: nil)
+        }
+        currentPlayer = player
+    }
+    
+    func stopCurrentPlayer() {
+        currentPlayer?.pause()
+        currentPlayer?.replaceCurrentItem(with: nil)
+        currentPlayer = nil
+    }
+}
+
+struct VideoPlayerView: View {
+    @StateObject private var viewModel = VideoPlayerViewModel()
+    @State private var selectedVideo: VideoItem?
+    @State private var showVideoPicker = false
+    
+    var body: some View {
+        NavigationStack {
+            VStack {
+                if viewModel.videos.isEmpty {
+                    VStack(spacing: 20) {
+                        Image(systemName: "video.badge.plus")
+                            .font(.system(size: 60))
+                            .foregroundColor(.gray)
+                        Text("No videos selected")
+                            .font(.title2)
+                            .foregroundColor(.gray)
+                        Text("Tap the button below to select videos from your photo library")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    GeometryReader { geometry in
+                        let screenWidth = geometry.size.width
+                        let screenHeight = geometry.size.height
+                        let padding: CGFloat = 12
+                        let spacing: CGFloat = 6
+                        let itemHeight = screenHeight * 0.15 // 15% of screen height
+                        let totalPadding = padding * 2 + spacing
+                        let itemWidth = (screenWidth - totalPadding) / 2
+
+                        ScrollView {
+                            LazyVGrid(columns: [
+                                GridItem(.flexible(), spacing: spacing),
+                                GridItem(.flexible(), spacing: spacing)
+                            ], spacing: spacing) {
+                                ForEach(viewModel.videos) { video in
+                                    VideoThumbnailView(
+                                        video: video,
+                                        width: itemWidth,
+                                        height: itemHeight
+                                    ) {
+                                        selectedVideo = video
+                                    }
+                                    .id(video.id)
+                                }
+                            }
+                            .padding(padding)
+                        }
+                    }
+                }
+            }
+            .background(Color.clear)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        showVideoPicker = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2)
+                    }
+                }
+            }
+            .sheet(isPresented: $showVideoPicker) {
+                CustomVideoPickerView(selectedVideos: $viewModel.videos)
+            }
+            .fullScreenCover(item: $selectedVideo) { video in
+                VideoPlayerDetailView(
+                    video: video,
+                    allVideos: viewModel.videos,
+                    onVideoEnd: {
+                        // Find current video index
+                        if let currentVideo = selectedVideo,
+                           let currentIndex = viewModel.videos.firstIndex(where: { $0.id == currentVideo.id }) {
+                            // Get next video index (loop back to start if last)
+                            let nextIndex = (currentIndex + 1) % viewModel.videos.count
+                            selectedVideo = viewModel.videos[nextIndex]
+                        }
+                    }
+                )
+            }
+            .onChange(of: selectedVideo) { oldValue, newValue in
+                // When a new video is selected, stop any currently playing video
+                // But don't stop if it's the same video (e.g., when looping back)
+                if let newValue = newValue, let oldValue = oldValue, newValue.id != oldValue.id {
+                    // A different video was selected while another was playing
+                    VideoPlayerManager.shared.stopCurrentPlayer()
+                }
+            }
+        }
+    }
+}
+
+// Shimmer loading effect
+struct ShimmerView: View {
+    @State private var phase: CGFloat = 0
+    
+    var body: some View {
+        ZStack {
+            // Base gray background
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(Color.gray.opacity(0.2))
+            
+            // Shimmer gradient overlay
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .white.opacity(0.3), location: 0.5),
+                            .init(color: .clear, location: 1)
+                        ]),
+                        startPoint: UnitPoint(x: -1 + phase, y: 0),
+                        endPoint: UnitPoint(x: phase, y: 0)
+                    )
+                )
+        }
+        .onAppear {
+            withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) {
+                phase = 2
+            }
+        }
+    }
+}
+
+struct VideoThumbnailView: View {
+    let video: VideoItem
+    let width: CGFloat
+    let height: CGFloat
+    let onTap: () -> Void
+    
+    var body: some View {
+        ZStack {
+            // Show static thumbnail first (fastest) - skip video preview for now
+            if let thumbnail = video.thumbnail {
+                // Show static thumbnail immediately
+                Image(uiImage: thumbnail)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            } else {
+                // Shimmer effect while loading
+                ShimmerView()
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            }
+            
+            // Duration overlay in bottom right
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    Text(formatDuration(video.duration))
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundColor(.white)
+                        .padding(4)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(4)
+                        .padding(4)
+                }
+            }
+        }
+        .frame(width: width, height: height)
+        .onTapGesture {
+            onTap()
+        }
+    }
+    
+    private func formatDuration(_ duration: TimeInterval) -> String {
+        // Round to nearest minute
+        let roundedMinutes = Int(round(duration / 60.0))
+        let hours = roundedMinutes / 60
+        let minutes = roundedMinutes % 60
+        
+        if hours > 0 {
+            return String(format: "%dh %dm", hours, minutes)
+        } else {
+            return String(format: "%dm", minutes)
+        }
+    }
+}
+
+// Custom video player view using AVPlayerLayer
+struct CustomVideoPlayerView: UIViewRepresentable {
+    let player: AVPlayer
+    
+    func makeUIView(context: Context) -> PlayerView {
+        let view = PlayerView()
+        view.backgroundColor = .black
+        view.player = player
+        return view
+    }
+    
+    func updateUIView(_ uiView: PlayerView, context: Context) {
+        uiView.player = player
+    }
+    
+    class PlayerView: UIView {
+        var playerLayer: AVPlayerLayer?
+        var player: AVPlayer? {
+            didSet {
+                if let player = player {
+                    if playerLayer == nil {
+                        let layer = AVPlayerLayer(player: player)
+                        layer.videoGravity = .resizeAspect
+                        self.layer.addSublayer(layer)
+                        playerLayer = layer
+                    } else {
+                        playerLayer?.player = player
+                    }
+                }
+            }
+        }
+        
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            playerLayer?.frame = bounds
+        }
+    }
+}
+
+struct VideoPlayerDetailView: View {
+    let video: VideoItem
+    let allVideos: [VideoItem]
+    let onVideoEnd: () -> Void
+    @Environment(\.dismiss) var dismiss
+    @State private var player: AVPlayer?
+    @State private var playerItem: AVPlayerItem?
+    @State private var timeObserver: Any?
+    @State private var observer: PlayerObserver?
+    @State private var observerAdded = false
+    @State private var rateObserver: NSKeyValueObservation?
+    @State private var isPlaying = false
+    @State private var currentTime: Double = 0
+    @State private var duration: Double = 0
+    @State private var isDragging = false
+    @State private var isSeeking = false
+    @State private var wasPlayingBeforeBackground = false
+    @State private var userPausedFromLockScreen = false
+    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @State private var keepAliveTimer: Timer?
+    @State private var thumbnailUpdateTimer: Timer?
+    @State private var currentThumbnail: UIImage?
+    
+    class PlayerObserver: NSObject {
+        var onStatusChange: (() -> Void)?
+        
+        override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
+            if keyPath == "status" {
+                onStatusChange?()
+            }
+        }
+    }
+    
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    
+                    if let player = player {
+                        CustomVideoPlayerView(player: player)
+                            .ignoresSafeArea()
+                    } else {
+                        ProgressView()
+                            .tint(.white)
+                    }
+                }
+                
+                // Custom scrubber
+                VStack(spacing: 0) {
+                    // Scrubber slider
+                    GeometryReader { geometry in
+                        ZStack(alignment: .leading) {
+                            // Background track with rounded ends
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.white.opacity(0.3))
+                                .frame(height: 8)
+                            
+                            // Progress track with rounded ends - animates with circle
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.white)
+                                .frame(width: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) : 0, height: 8)
+                                .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                            
+                            // Notches for every 15 minutes (skip the start)
+                            if duration > 0 {
+                                ForEach(1..<Int(duration / 900) + 1, id: \.self) { notchIndex in
+                                    let notchTime = Double(notchIndex * 900) // 15 minutes = 900 seconds
+                                    if notchTime <= duration {
+                                        Rectangle()
+                                            .fill(Color.white.opacity(0.5))
+                                            .frame(width: 2, height: 8)
+                                            .offset(x: geometry.size.width * CGFloat(notchTime / duration) - 1, y: 0)
+                                    }
+                                }
+                            }
+                            
+                            // Slider thumb - big obvious circle
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 32, height: 32)
+                                .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
+                                .offset(x: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) - 16 : -16)
+                                .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { value in
+                                            isDragging = true
+                                            isSeeking = true
+                                            let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                            currentTime = newValue * duration
+                                        }
+                                        .onEnded { value in
+                                            let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                            currentTime = newValue * duration
+                                            seekToTime(currentTime)
+                                            // Keep isDragging true until seek completes
+                                        }
+                                )
+                                .onTapGesture { location in
+                                    isSeeking = true
+                                    let newValue = max(0, min(1, Double(location.x / geometry.size.width)))
+                                    currentTime = newValue * duration
+                                    seekToTime(currentTime)
+                                }
+                        }
+                    }
+                    .frame(height: 44)
+                    .padding(.horizontal, 20)
+                }
+                .background(Color.black)
+                
+                // Controls: Play/Pause and Skip buttons
+                HStack(spacing: 20) {
+                    // Play/Pause button
+                    Button(action: {
+                        togglePlayPause()
+                    }) {
+                        Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 44))
+                            .foregroundColor(.white)
+                    }
+                    
+                    // Skip forward buttons
+                    Button(action: {
+                        skipForward(minutes: 15)
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "forward.fill")
+                            Text("15m")
+                        }
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .background(Color.white.opacity(0.2))
+                        .cornerRadius(8)
+                    }
+                    
+                    Button(action: {
+                        skipForward(minutes: 30)
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "forward.fill")
+                            Text("30m")
+                        }
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .background(Color.white.opacity(0.2))
+                        .cornerRadius(8)
+                    }
+                }
+                .padding(.vertical, 20)
+                .background(Color.black)
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        // Stop everything IMMEDIATELY - no delay
+                        stopPlayerImmediately()
+                        dismiss()
+                    }
+                    .foregroundColor(.white)
+                }
+            }
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .onAppear {
+                setupAudioSession()
+                setupPlayer()
+                
+                // Ensure audio session stays active
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true, options: [])
+                } catch {
+                    print("Failed to activate audio session on appear: \(error)")
+                }
+            }
+            .onDisappear {
+                // Stop player immediately when view disappears (backup in case Done wasn't called)
+                stopPlayerImmediately()
+                print("VideoPlayerDetailView disappeared - stopped playback")
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                // Track if player was playing before going to background
+                if let player = player {
+                    wasPlayingBeforeBackground = (player.rate > 0)
+                    userPausedFromLockScreen = false
+                    
+                    // Start background task to keep app active during transition
+                    let taskID = UIApplication.shared.beginBackgroundTask {
+                        // End background task if it expires
+                        if self.backgroundTaskID != .invalid {
+                            UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                            self.backgroundTaskID = .invalid
+                        }
+                    }
+                    backgroundTaskID = taskID
+                    
+                    // CRITICAL: Ensure audio session stays active BEFORE going to background
+                    do {
+                        let audioSession = AVAudioSession.sharedInstance()
+                        // Ensure category is set correctly
+                        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                        // Keep session active - use empty options to ensure session stays active
+                        try audioSession.setActive(true, options: [])
+                    } catch {
+                        print("Failed to keep audio session active: \(error)")
+                    }
+                    
+                    // Generate thumbnail from current video frame when locking
+                    generateThumbnailFromCurrentTime()
+                    
+                    // Update now playing info BEFORE going to background
+                    updateNowPlayingInfo()
+                    
+                    // CRITICAL: Force player to keep playing - be VERY aggressive
+                    if wasPlayingBeforeBackground {
+                        // Immediately set rate to 1.0 BEFORE checking if it's 0
+                        // This prevents any pause from happening
+                        player.rate = 1.0
+                        player.play()
+                        
+                        // Use a tight loop to ensure it stays playing during transition
+                        DispatchQueue.main.async {
+                            if self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                                if let p = self.player, p.rate == 0 {
+                                    p.play()
+                                    p.rate = 1.0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                // Ensure audio session is active in background
+                do {
+                    let audioSession = AVAudioSession.sharedInstance()
+                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                    try audioSession.setActive(true, options: [])
+                } catch {
+                    print("Failed to keep audio session active in background: \(error)")
+                }
+                
+                // Update now playing info
+                updateNowPlayingInfo()
+                
+                // CRITICAL: Force player to continue - be VERY aggressive
+                if let player = player, wasPlayingBeforeBackground, !userPausedFromLockScreen {
+                    // Immediately force play - don't check rate first
+                    player.play()
+                    player.rate = 1.0
+                    
+                    // Multiple attempts to ensure it stays playing
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+                        if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
+                            if p.rate == 0 {
+                                p.play()
+                                p.rate = 1.0
+                            }
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
+                            if p.rate == 0 {
+                                p.play()
+                                p.rate = 1.0
+                            }
+                        }
+                    }
+                }
+                
+                // End background task after a short delay
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    if self.backgroundTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                        self.backgroundTaskID = .invalid
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                // Update when app comes to foreground
+                updateNowPlayingInfo()
+            }
+        }
+    }
+    
+    private func stopPlayerImmediately() {
+        print("Stopping player IMMEDIATELY - no delay")
+        
+        // Clean up player item observer FIRST (before replacing item)
+        if observerAdded, let observer = observer, let playerItem = playerItem {
+            // Only remove if we actually added it
+            playerItem.removeObserver(observer, forKeyPath: "status")
+            self.observer = nil
+            self.observerAdded = false
+        }
+        
+        // Stop player IMMEDIATELY - synchronous, no async operations
+        if let player = player {
+            player.pause()
+            player.rate = 0.0
+            player.replaceCurrentItem(with: nil)
+        }
+        
+        // Remove from shared manager IMMEDIATELY
+        VideoPlayerManager.shared.stopCurrentPlayer()
+        
+        // Clean up time observer IMMEDIATELY
+        if let timeObserver = timeObserver {
+            player?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        
+        // Clean up rate observer IMMEDIATELY
+        rateObserver?.invalidate()
+        rateObserver = nil
+        
+        // Stop timers IMMEDIATELY
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
+        thumbnailUpdateTimer?.invalidate()
+        thumbnailUpdateTimer = nil
+        
+        // Clean up remote command center IMMEDIATELY
+        let commandCenter = MPRemoteCommandCenter.shared()
+        commandCenter.playCommand.removeTarget(nil)
+        commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.stopCommand.removeTarget(nil)
+        commandCenter.skipForwardCommand.removeTarget(nil)
+        commandCenter.skipBackwardCommand.removeTarget(nil)
+        
+        // Clear now playing info IMMEDIATELY
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        
+        // Reset state
+        wasPlayingBeforeBackground = false
+        userPausedFromLockScreen = false
+    }
+    
+    private func setupAudioSession() {
+        // Configure audio session for background video playback
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            
+            // Use .playback category which allows background audio/video playback
+            // This is critical - .playback category allows background playback
+            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+            
+            // Activate the session - this is critical for background playback
+            try audioSession.setActive(true)
+            
+            print("Audio session configured successfully for background playback")
+        } catch let error as NSError {
+            print("Failed to setup audio session: \(error.localizedDescription)")
+            print("Error domain: \(error.domain), code: \(error.code)")
+        }
+    }
+    
+    private func observePlayerRate() {
+        guard let player = player else { return }
+        
+        // Observe player rate to update playing state
+        rateObserver = player.observe(\.rate, options: [.new, .initial]) { player, _ in
+            // Update playing state
+            DispatchQueue.main.async {
+                self.isPlaying = player.rate > 0
+                self.updateNowPlayingInfo()
+                
+                // CRITICAL: If player stops and we were playing before, auto-resume IMMEDIATELY
+                // This must work even during the transition to background
+                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                    // Resume IMMEDIATELY - no delay, no state check
+                    player.play()
+                    
+                    // Force rate to 1.0 to ensure it stays playing
+                    player.rate = 1.0
+                    
+                    // Also ensure audio session is active
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true, options: [])
+                    } catch {
+                        print("Failed to reactivate audio session: \(error)")
+                    }
+                }
+            }
+        }
+        
+        // Start aggressive keep-alive timer to prevent any pauses
+        startKeepAliveTimer()
+    }
+    
+    private func startKeepAliveTimer() {
+        // Stop any existing timer
+        keepAliveTimer?.invalidate()
+        
+        // Create a timer that runs every 0.05 seconds to ensure player keeps playing
+        // This aggressive timer prevents ANY pause from happening
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+            guard let player = self.player else {
+                return
+            }
+            
+            // Only intervene if we were playing before background AND user didn't pause
+            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen else {
+                return
+            }
+            
+            // If player rate dropped to 0, immediately resume
+            if player.rate == 0 {
+                player.play()
+                player.rate = 1.0
+                
+                // Ensure audio session is active
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true, options: [])
+                } catch {
+                    // Silent fail - just keep trying
+                }
+            } else if player.rate < 1.0 {
+                // If rate is not 1.0, force it to 1.0
+                player.rate = 1.0
+            }
+        }
+        
+        // Add timer to main run loop to ensure it runs even during transitions
+        RunLoop.main.add(keepAliveTimer!, forMode: .common)
+    }
+    
+    private func stopKeepAliveTimer() {
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
+    }
+    
+    private func setupRemoteCommandCenter() {
+        // Enable remote command center for lock screen controls
+        let commandCenter = MPRemoteCommandCenter.shared()
+        
+        // Clear any existing targets first
+        commandCenter.playCommand.removeTarget(nil)
+        commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.stopCommand.removeTarget(nil)
+        commandCenter.skipForwardCommand.removeTarget(nil)
+        commandCenter.skipBackwardCommand.removeTarget(nil)
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
+        
+        // Enable basic playback commands
+        commandCenter.playCommand.isEnabled = true
+        commandCenter.pauseCommand.isEnabled = true
+        commandCenter.stopCommand.isEnabled = true
+        
+        // Enable skip commands (fast forward/rewind)
+        commandCenter.skipForwardCommand.isEnabled = true
+        commandCenter.skipBackwardCommand.isEnabled = true
+        commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 900)] // 15 minutes = 900 seconds
+        commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 900)] // 15 minutes = 900 seconds
+        
+        // Also enable next/previous track as fast forward/rewind
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.isEnabled = true
+        
+        commandCenter.playCommand.addTarget { _ in
+            self.userPausedFromLockScreen = false
+            self.wasPlayingBeforeBackground = true
+            self.player?.play()
+            self.isPlaying = true
+            self.updateNowPlayingInfo()
+            return .success
+        }
+        
+        commandCenter.pauseCommand.addTarget { _ in
+            // User manually paused from lock screen
+            self.userPausedFromLockScreen = true
+            self.wasPlayingBeforeBackground = false
+            self.player?.pause()
+            self.isPlaying = false
+            self.updateNowPlayingInfo()
+            return .success
+        }
+        
+        commandCenter.stopCommand.addTarget { _ in
+            self.player?.pause()
+            self.isPlaying = false
+            self.updateNowPlayingInfo()
+            return .success
+        }
+        
+        // Fast forward (skip forward 15 minutes)
+        commandCenter.skipForwardCommand.addTarget { event in
+            guard let player = self.player else { return .commandFailed }
+            self.skipForward(minutes: 15)
+            return .success
+        }
+        
+        // Rewind (skip backward 15 minutes)
+        commandCenter.skipBackwardCommand.addTarget { event in
+            guard let player = self.player else { return .commandFailed }
+            self.skipBackward(minutes: 15)
+            return .success
+        }
+        
+        // Next track as fast forward
+        commandCenter.nextTrackCommand.addTarget { _ in
+            guard let player = self.player else { return .commandFailed }
+            self.skipForward(minutes: 15)
+            return .success
+        }
+        
+        // Previous track as rewind
+        commandCenter.previousTrackCommand.addTarget { _ in
+            guard let player = self.player else { return .commandFailed }
+            self.skipBackward(minutes: 15)
+            return .success
+        }
+    }
+    
+    private func updateNowPlayingInfo() {
+        guard let player = player, let playerItem = playerItem else { return }
+        
+        // Only update if player item is ready
+        guard playerItem.status == .readyToPlay else { return }
+        
+        var nowPlayingInfo = [String: Any]()
+        
+        // Set app name as title
+        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue"
+        
+        let duration = playerItem.duration
+        if duration.isValid && !duration.isIndefinite {
+            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration.seconds
+        }
+        
+        let currentTime = player.currentTime()
+        if currentTime.isValid {
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime.seconds
+        }
+        
+        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = player.rate
+        
+        // Use current thumbnail if available, otherwise fall back to video thumbnail
+        let thumbnailToUse = currentThumbnail ?? video.thumbnail
+        if let thumbnail = thumbnailToUse {
+            // Use high resolution for lock screen (1000x1000 for better quality)
+            let highResSize = CGSize(width: 1000, height: 1000)
+            let artwork = MPMediaItemArtwork(boundsSize: highResSize) { size in
+                // Return the thumbnail scaled to the requested size
+                return thumbnail
+            }
+            nowPlayingInfo[MPMediaItemPropertyArtwork] = artwork
+        }
+        
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+    }
+    
+    private func generateThumbnailFromCurrentTime() {
+        guard let player = player,
+              let playerItem = playerItem else {
+            return
+        }
+        
+        let currentTime = player.currentTime()
+        guard currentTime.isValid else { return }
+        
+        let asset = playerItem.asset
+        
+        // Generate thumbnail at current video position with high resolution
+        let imageGenerator = AVAssetImageGenerator(asset: asset)
+        imageGenerator.appliesPreferredTrackTransform = true
+        imageGenerator.requestedTimeToleranceAfter = .zero
+        imageGenerator.requestedTimeToleranceBefore = .zero
+        
+        // Use high resolution (1000x1000) for better quality on lock screen
+        imageGenerator.maximumSize = CGSize(width: 1000, height: 1000)
+        
+        Task {
+            do {
+                let cgImage = try await imageGenerator.image(at: currentTime).image
+                let thumbnail = UIImage(cgImage: cgImage)
+                
+                await MainActor.run {
+                    self.currentThumbnail = thumbnail
+                    self.updateNowPlayingInfo()
+                }
+            } catch {
+                print("Failed to generate thumbnail: \(error)")
+            }
+        }
+    }
+    
+    private func startThumbnailUpdateTimer() {
+        // Stop any existing timer
+        thumbnailUpdateTimer?.invalidate()
+        
+        // Generate initial thumbnail
+        generateThumbnailFromCurrentTime()
+        
+        // Create a timer that updates the thumbnail every 30 seconds
+        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
+            self.generateThumbnailFromCurrentTime()
+        }
+        
+        // Add timer to main run loop to ensure it runs even during transitions
+        if let timer = thumbnailUpdateTimer {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+    
+    private func stopThumbnailUpdateTimer() {
+        thumbnailUpdateTimer?.invalidate()
+        thumbnailUpdateTimer = nil
+    }
+    
+    private func setupPlayer() {
+        // Check if we need to load the actual video URL (lazy loading)
+        if video.url.scheme == "placeholder", let assetIdentifier = video.assetIdentifier {
+            // Load the actual video URL
+            Task {
+                if let actualURL = await loadVideoURL(for: assetIdentifier) {
+                    await MainActor.run {
+                        let playerItem = AVPlayerItem(url: actualURL)
+                        self.playerItem = playerItem
+                        self.player = AVPlayer(playerItem: playerItem)
+                        
+                        // Register with shared manager to ensure only one video plays at a time
+                        VideoPlayerManager.shared.setCurrentPlayer(self.player)
+                        
+                        // Configure player for background playback
+                        self.player?.automaticallyWaitsToMinimizeStalling = false
+                        self.player?.allowsExternalPlayback = true // Allow AirPlay
+                        
+                        // Ensure audio plays even when silent switch is on
+                        self.player?.isMuted = false
+                        self.player?.volume = 1.0
+                        
+                        // Prevent player from pausing when app goes to background
+                        self.player?.preventsDisplaySleepDuringVideoPlayback = true
+                        
+                        // Set up remote command center
+                        self.setupRemoteCommandCenter()
+                        
+                        // Time observer is set up in setupTimeObserver()
+                        
+                        // Update now playing info when item is ready
+                        NotificationCenter.default.addObserver(
+                            forName: .AVPlayerItemNewErrorLogEntry,
+                            object: playerItem,
+                            queue: .main
+                        ) { _ in
+                            self.updateNowPlayingInfo()
+                        }
+                        
+                        // Observe when video ends to play next video
+                        NotificationCenter.default.addObserver(
+                            forName: .AVPlayerItemDidPlayToEndTime,
+                            object: playerItem,
+                            queue: .main
+                        ) { _ in
+                            print("Video ended, playing next video")
+                            self.onVideoEnd()
+                        }
+                        
+                        // Update now playing info when item status changes
+                        let playerObserver = PlayerObserver()
+                        playerObserver.onStatusChange = {
+                            self.updateNowPlayingInfo()
+                        }
+                        self.observer = playerObserver
+                        playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
+                        self.observerAdded = true
+                        
+                        // Initial now playing info
+                        self.updateNowPlayingInfo()
+                        
+                        // Observe player rate to auto-resume if paused
+                        self.observePlayerRate()
+                        
+                        // Set up time observer for scrubber
+                        self.setupTimeObserver()
+                        
+                        // Start thumbnail update timer
+                        self.startThumbnailUpdateTimer()
+                        
+                        // Get duration
+                        let durationSeconds = playerItem.duration.seconds
+                        if durationSeconds.isFinite {
+                            self.duration = durationSeconds
+                        }
+                        
+                        self.player?.play()
+                        self.isPlaying = true
+                        self.wasPlayingBeforeBackground = true
+                    }
+                } else {
+                    // Failed to load video URL
+                    print("Failed to load video URL for: \(assetIdentifier)")
+                }
+            }
+        } else {
+            // Use the URL directly
+            let url = video.url
+            let playerItem = AVPlayerItem(url: url)
+            self.playerItem = playerItem
+            player = AVPlayer(playerItem: playerItem)
+            
+            // Register with shared manager to ensure only one video plays at a time
+            VideoPlayerManager.shared.setCurrentPlayer(player)
+            
+            // Configure player for background playback
+            player?.automaticallyWaitsToMinimizeStalling = false
+            player?.allowsExternalPlayback = true // Allow AirPlay
+            
+            // Ensure audio plays even when silent switch is on
+            player?.isMuted = false
+            player?.volume = 1.0
+            
+            // Prevent player from pausing when app goes to background
+            player?.preventsDisplaySleepDuringVideoPlayback = true
+            
+            // Set up remote command center
+            setupRemoteCommandCenter()
+            
+            // Time observer is set up in setupTimeObserver()
+            
+            // Update now playing info when item is ready
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemNewErrorLogEntry,
+                object: playerItem,
+                queue: .main
+            ) { _ in
+                self.updateNowPlayingInfo()
+            }
+            
+            // Observe when video ends to play next video
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: playerItem,
+                queue: .main
+            ) { _ in
+                print("Video ended, playing next video")
+                self.onVideoEnd()
+            }
+            
+            // Update now playing info when item status changes
+            let playerObserver = PlayerObserver()
+            playerObserver.onStatusChange = {
+                self.updateNowPlayingInfo()
+            }
+            self.observer = playerObserver
+            playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
+            self.observerAdded = true
+            
+            // Initial now playing info
+            updateNowPlayingInfo()
+            
+            // Observe player rate to auto-resume if paused
+            observePlayerRate()
+            
+            // Set up time observer for scrubber
+            setupTimeObserver()
+            
+            // Start thumbnail update timer
+            startThumbnailUpdateTimer()
+            
+            // Get duration
+            let durationSeconds = playerItem.duration.seconds
+            if durationSeconds.isFinite {
+                self.duration = durationSeconds
+            }
+            
+            player?.play()
+            isPlaying = true
+            wasPlayingBeforeBackground = true
+        }
+    }
+    
+    private func setupTimeObserver() {
+        guard let player = player else { return }
+        
+        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            // Don't update if dragging or seeking
+            guard !self.isDragging && !self.isSeeking else { return }
+            self.currentTime = time.seconds
+            
+            // Update duration if needed
+            if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
+                self.duration = playerItem.duration.seconds
+            }
+            
+            // Update playing state
+            self.isPlaying = player.rate > 0
+        }
+    }
+    
+    private func togglePlayPause() {
+        guard let player = player else { return }
+        
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+            wasPlayingBeforeBackground = false
+        } else {
+            player.play()
+            isPlaying = true
+            wasPlayingBeforeBackground = true
+        }
+        updateNowPlayingInfo()
+    }
+    
+    private func seekToTime(_ time: Double) {
+        guard let player = player else { return }
+        
+        let seekTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        player.seek(to: seekTime) { completed in
+            if completed {
+                // Update current time to match seeked position
+                self.currentTime = time
+                // Reset dragging and seeking flags
+                self.isDragging = false
+                self.isSeeking = false
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+    
+    private func skipBackward(minutes: Int) {
+        guard let player = player else { return }
+        
+        let currentTime = player.currentTime()
+        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
+        var newTime = CMTimeSubtract(currentTime, skipInterval)
+        
+        // Ensure we don't go before the start
+        if CMTimeCompare(newTime, CMTime.zero) < 0 {
+            newTime = CMTime.zero
+        }
+        
+        // Get video duration to ensure we don't skip past the end
+        if let playerItem = playerItem {
+            let duration = playerItem.duration
+            if duration.isValid && !duration.isIndefinite {
+                // Snap to nearest 15-minute notch
+                let newTimeSeconds = max(newTime.seconds, 0)
+                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+                let finalTime = max(snappedSeconds, 0)
+                
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                // Animate the circle to the new position
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            } else {
+                // Snap to nearest 15-minute notch
+                let newTimeSeconds = max(newTime.seconds, 0)
+                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+                let finalTime = max(snappedSeconds, 0)
+                
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                // Animate the circle to the new position
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            }
+        } else {
+            // Snap to nearest 15-minute notch
+            let newTimeSeconds = max(newTime.seconds, 0)
+            let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+            let finalTime = max(snappedSeconds, 0)
+            
+            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+            let seekTimeSeconds = seekTime.seconds
+            
+            // Animate the circle to the new position
+            isSeeking = true
+            withAnimation(.easeOut(duration: 0.3)) {
+                self.currentTime = seekTimeSeconds
+            }
+            
+            player.seek(to: seekTime) { completed in
+                if completed {
+                    self.currentTime = seekTimeSeconds
+                    self.isSeeking = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+    
+    private func skipForward(minutes: Int) {
+        guard let player = player else { return }
+        
+        let currentTime = player.currentTime()
+        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
+        var newTime = CMTimeAdd(currentTime, skipInterval)
+        
+        // Get video duration to ensure we don't skip past the end
+        if let playerItem = playerItem {
+            let duration = playerItem.duration
+            if duration.isValid && !duration.isIndefinite {
+                // Snap to nearest 15-minute notch
+                let newTimeSeconds = min(newTime.seconds, duration.seconds)
+                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+                let finalTime = min(snappedSeconds, duration.seconds)
+                
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                // Animate the circle to the new position
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        // Ensure current time matches seeked position
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            } else {
+                // Snap to nearest 15-minute notch
+                let newTimeSeconds = newTime.seconds
+                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+                
+                let seekTime = CMTime(seconds: snappedSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                // Animate the circle to the new position
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            }
+        } else {
+            // Snap to nearest 15-minute notch
+            let newTimeSeconds = newTime.seconds
+            let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+            
+            let seekTime = CMTime(seconds: snappedSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+            let seekTimeSeconds = seekTime.seconds
+            
+            // Animate the circle to the new position
+            isSeeking = true
+            withAnimation(.easeOut(duration: 0.3)) {
+                self.currentTime = seekTimeSeconds
+            }
+            
+            player.seek(to: seekTime) { completed in
+                if completed {
+                    self.currentTime = seekTimeSeconds
+                    self.isSeeking = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+    
+    private func loadVideoURL(for identifier: String) async -> URL? {
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        guard let asset = fetchResult.firstObject else {
+            print("Asset not found for identifier: \(identifier)")
+            return nil
+        }
+        
+        var videoURL: URL?
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic // Use automatic for faster initial load
+        
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            PHImageManager.default().requestAVAsset(
+                forVideo: asset,
+                options: options
+            ) { avAsset, _, info in
+                if let info = info {
+                    if let error = info[PHImageErrorKey] as? Error {
+                        print("Error loading video: \(error.localizedDescription)")
+                    }
+                }
+                
+                if let urlAsset = avAsset as? AVURLAsset {
+                    videoURL = urlAsset.url
+                    print("Successfully loaded video URL: \(urlAsset.url)")
+                } else {
+                    print("Failed to get URL from AVAsset")
+                }
+                
+                continuation.resume()
+            }
+        }
+        
+        return videoURL
+    }
+}
+
+#Preview {
+    VideoPlayerView()
+}
