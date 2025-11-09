@@ -130,6 +130,39 @@ final class Coordinator: NSObject {
         isReady = false
         duration = 0
         
+        // First, check for cached preview
+        if let previewURL = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier) {
+            // Use cached preview - much faster!
+            let asset = AVAsset(url: previewURL)
+            preparePlayer(with: asset, isPreview: true)
+            return
+        }
+        
+        // If no cached preview, generate it in background and use full video as fallback
+        // Start generating preview in background (non-blocking)
+        VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { [weak self] previewURL in
+            guard let self = self else { return }
+            // If preview was generated, use it
+            if let previewURL = previewURL {
+                DispatchQueue.main.async {
+                    // Only use preview if we're still loading the same asset
+                    if self.currentAssetIdentifier == assetIdentifier {
+                        let asset = AVAsset(url: previewURL)
+                        self.preparePlayer(with: asset, isPreview: true)
+                    }
+                }
+            } else {
+                // Fallback to full video if preview generation failed
+                self.loadFullVideo(assetIdentifier: assetIdentifier)
+            }
+        }
+        
+        // Also start loading full video as immediate fallback (in case preview takes too long)
+        // But prioritize preview if it becomes available
+        loadFullVideo(assetIdentifier: assetIdentifier)
+    }
+    
+    private func loadFullVideo(assetIdentifier: String) {
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
         guard let asset = fetchResult.firstObject else { return }
         
@@ -144,22 +177,31 @@ final class Coordinator: NSObject {
         ) { [weak self] avAsset, _, _ in
             guard let self = self, let avAsset = avAsset else { return }
             DispatchQueue.main.async {
-                self.preparePlayer(with: avAsset)
+                // Only use full video if we don't have a preview ready
+                if self.currentAssetIdentifier == assetIdentifier && !self.isReady {
+                    self.preparePlayer(with: avAsset, isPreview: false)
+                }
             }
         }
     }
     
-    private func preparePlayer(with asset: AVAsset) {
+    private func preparePlayer(with asset: AVAsset, isPreview: Bool) {
         guard let container = container else { return }
+        
+        // Cancel any pending full video load if we have a preview
+        if isPreview, let requestID = assetRequestID {
+            PHImageManager.default().cancelImageRequest(requestID)
+            assetRequestID = nil
+        }
         
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 0
-        playerItem.preferredPeakBitRate = 1_000_000
+        playerItem.preferredPeakBitRate = isPreview ? 500_000 : 1_000_000 // Lower bitrate for previews
         playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         playerItem.seekingWaitsForVideoCompositionRendering = false
         
         let player = AVPlayer(playerItem: playerItem)
-        player.actionAtItemEnd = .pause
+        player.actionAtItemEnd = .none // We'll handle looping manually for previews
         player.isMuted = true
         player.automaticallyWaitsToMinimizeStalling = false
         
@@ -180,17 +222,52 @@ final class Coordinator: NSObject {
                 DispatchQueue.main.async {
                     self.statusObservation?.invalidate()
                     self.statusObservation = nil
-                    self.playerItemReady()
+                    self.playerItemReady(isPreview: isPreview)
                 }
             }
         }
     }
     
-    private func playerItemReady() {
+    private func playerItemReady(isPreview: Bool) {
         guard !isReady else { return }
         isReady = true
         container?.setLoading(visible: false, animated: true)
-        startInitialSnippet()
+        
+        if isPreview {
+            // For preview videos, just play from start and let it loop
+            startPreviewPlayback()
+        } else {
+            // For full videos, use the snippet-based playback
+            startInitialSnippet()
+        }
+    }
+    
+    private func startPreviewPlayback() {
+        guard let player = player else { return }
+        
+        // Seek to start and play
+        player.seek(to: .zero) { [weak self] finished in
+            guard let self = self, finished else { return }
+            player.play()
+            self.container?.setFade(alpha: 0.0, duration: self.fadeDuration)
+        }
+        
+        // Set up loop notification
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(previewDidLoop),
+            name: .AVPlayerItemDidPlayToEndTime,
+            object: player.currentItem
+        )
+    }
+    
+    @objc private func previewDidLoop() {
+        guard let player = player else { return }
+        player.seek(to: .zero) { finished in
+            if finished {
+                player.play()
+            }
+        }
     }
     
     private func startInitialSnippet() {
@@ -273,6 +350,9 @@ final class Coordinator: NSObject {
         
         statusObservation?.invalidate()
         statusObservation = nil
+        
+        // Remove loop notification observer
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
         
         player?.pause()
         player = nil

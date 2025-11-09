@@ -1377,26 +1377,41 @@ struct VideoPlayerDetailView: View {
         guard let player = player else { return }
         
         let currentTime = player.currentTime()
+        let currentTimeSeconds = currentTime.seconds
         let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
         var newTime = CMTimeAdd(currentTime, skipInterval)
         
-        // Get video duration to ensure we don't skip past the end
+        // Get video duration to check if skip would go past the end
         if let playerItem = playerItem {
             let duration = playerItem.duration
             if duration.isValid && !duration.isIndefinite {
-                let newTimeSeconds = min(newTime.seconds, duration.seconds)
+                let durationSeconds = duration.seconds
                 
-                // Only snap to nearest 15-minute notch for 15m and 30m buttons
-                let finalTime: Double
+                // Calculate the target time after skipping
+                let targetTimeSeconds: Double
                 if minutes == 15 || minutes == 30 {
+                    // For 15m and 30m buttons, snap to nearest 15-minute notch
+                    let newTimeSeconds = newTime.seconds
                     let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
-                    finalTime = min(snappedSeconds, duration.seconds)
+                    targetTimeSeconds = min(snappedSeconds, durationSeconds)
                 } else {
                     // For 1m button, skip exactly the requested amount
-                    finalTime = newTimeSeconds
+                    targetTimeSeconds = min(newTime.seconds, durationSeconds)
                 }
                 
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                // Check if the skip would go past the end (or reach the end)
+                // If we're already at or past the target time, or if target time >= duration, skip to next video
+                let timeRemaining = durationSeconds - currentTimeSeconds
+                let skipAmount = Double(minutes * 60)
+                
+                if timeRemaining <= skipAmount || targetTimeSeconds >= durationSeconds {
+                    // Skip would go past the end, so skip to next video
+                    onVideoEnd()
+                    return
+                }
+                
+                // Normal skip - seek to the target time
+                let seekTime = CMTime(seconds: targetTimeSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
                 let seekTimeSeconds = seekTime.seconds
                 
                 // Animate the circle to the new position
@@ -1414,20 +1429,18 @@ struct VideoPlayerDetailView: View {
                     }
                 }
             } else {
-                // Only snap to nearest 15-minute notch for 15m and 30m buttons
+                // Duration not available, proceed with normal skip
                 let finalTime: Double
                 if minutes == 15 || minutes == 30 {
-                    let snappedSeconds = round(newTime.seconds / 900) * 900 // Round to nearest 15 minutes
+                    let snappedSeconds = round(newTime.seconds / 900) * 900
                     finalTime = snappedSeconds
                 } else {
-                    // For 1m button, skip exactly the requested amount
                     finalTime = newTime.seconds
                 }
                 
                 let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
                 let seekTimeSeconds = seekTime.seconds
                 
-                // Animate the circle to the new position
                 isSeeking = true
                 withAnimation(.easeOut(duration: 0.3)) {
                     self.currentTime = seekTimeSeconds
@@ -1442,20 +1455,18 @@ struct VideoPlayerDetailView: View {
                 }
             }
         } else {
-            // Only snap to nearest 15-minute notch for 15m and 30m buttons
+            // No player item, proceed with normal skip
             let finalTime: Double
             if minutes == 15 || minutes == 30 {
-                let snappedSeconds = round(newTime.seconds / 900) * 900 // Round to nearest 15 minutes
+                let snappedSeconds = round(newTime.seconds / 900) * 900
                 finalTime = snappedSeconds
             } else {
-                // For 1m button, skip exactly the requested amount
                 finalTime = newTime.seconds
             }
             
             let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
             let seekTimeSeconds = seekTime.seconds
             
-            // Animate the circle to the new position
             isSeeking = true
             withAnimation(.easeOut(duration: 0.3)) {
                 self.currentTime = seekTimeSeconds

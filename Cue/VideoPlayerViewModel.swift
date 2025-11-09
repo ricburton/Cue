@@ -71,6 +71,20 @@ class VideoPlayerViewModel: ObservableObject {
                 self.videos = quickVideos.sorted { $0.duration > $1.duration }
             }
             
+            // STEP 1.5: Generate previews in background for all videos (non-blocking)
+            // This ensures previews are ready when thumbnails need them
+            Task.detached(priority: .background) {
+                for identifier in identifiers {
+                    // Check if preview already exists
+                    if !VideoPreviewCache.shared.hasPreview(for: identifier) {
+                        // Generate preview in background
+                        VideoPreviewCache.shared.generatePreview(for: identifier) { _ in
+                            // Preview generated, will be used next time thumbnail loads
+                        }
+                    }
+                }
+            }
+            
             // STEP 2: Load thumbnails in parallel in background (high concurrency)
             await withTaskGroup(of: (String, UIImage?).self) { group in
                 // Load all thumbnails concurrently
@@ -146,6 +160,17 @@ class VideoPlayerViewModel: ObservableObject {
                 self.videos.append(contentsOf: uniqueNewVideos)
                 self.videos.sort { $0.duration > $1.duration }
                 // saveVideos() is called automatically via didSet
+            }
+            
+            // Generate previews for new videos in background (non-blocking)
+            for video in loadedVideos {
+                let assetIdentifier = video.assetIdentifier ?? video.id
+                // Generate preview in background - don't wait for it
+                Task.detached(priority: .background) {
+                    VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { _ in
+                        // Preview generated, will be used next time thumbnail loads
+                    }
+                }
             }
         }
     }
