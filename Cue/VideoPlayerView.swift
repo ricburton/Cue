@@ -377,138 +377,245 @@ struct VideoPlayerDetailView: View {
     }
     
     var body: some View {
-        ZStack {
-            // Blurred background video
-            if let player = player {
-                BlurredBackgroundVideoView(player: player)
-                    .ignoresSafeArea()
-            }
-            
-            VStack(spacing: 0) {
-                ZStack {
-                    if let player = player {
-                        CustomVideoPlayerView(player: player)
-                            .padding(12)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .ignoresSafeArea()
-                    } else {
-                        ProgressView()
-                            .tint(.white)
-                    }
+        GeometryReader { screenGeometry in
+            ZStack {
+                // Blurred background video
+                if let player = player {
+                    BlurredBackgroundVideoView(player: player)
+                        .ignoresSafeArea()
                 }
                 
-                // Custom scrubber
                 VStack(spacing: 0) {
-                    // Scrubber slider
-                    GeometryReader { geometry in
-                        ZStack(alignment: .leading) {
-                            // Background track with rounded ends
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.white.opacity(0.3))
-                                .frame(height: 8)
-                            
-                            // Progress track with rounded ends - animates with circle
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.white)
-                                .frame(width: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) : 0, height: 8)
-                                .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
-                            
-                            // Notches for every 15 minutes (skip the start)
-                            if duration > 0 {
-                                ForEach(1..<Int(duration / 900) + 1, id: \.self) { notchIndex in
-                                    let notchTime = Double(notchIndex * 900) // 15 minutes = 900 seconds
-                                    if notchTime <= duration {
-                                        Rectangle()
-                                            .fill(Color.white.opacity(0.35))
-                                            .frame(width: 2, height: 8)
-                                            .offset(x: geometry.size.width * CGFloat(notchTime / duration) - 1, y: 0)
+                    ZStack {
+                        if let player = player {
+                            CustomVideoPlayerView(player: player)
+                                .padding(12)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .ignoresSafeArea()
+                        } else {
+                            ProgressView()
+                                .tint(.white)
+                        }
+                    }
+                    
+                    Spacer()
+                    
+                    // Controls section at the bottom
+                    VStack(spacing: 0) {
+                        // Custom scrubber
+                        VStack(spacing: 0) {
+                            // Scrubber slider
+                            GeometryReader { geometry in
+                                ZStack(alignment: .leading) {
+                                    // Background track with rounded ends
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(Color.white.opacity(0.3))
+                                        .frame(height: 8)
+                                    
+                                    // Progress track with rounded ends - animates with circle
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(Color.white)
+                                        .frame(width: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) : 0, height: 8)
+                                        .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                                    
+                                    // Notches for every 15 minutes (skip the start)
+                                    if duration > 0 {
+                                        ForEach(1..<Int(duration / 900) + 1, id: \.self) { notchIndex in
+                                            let notchTime = Double(notchIndex * 900) // 15 minutes = 900 seconds
+                                            if notchTime <= duration {
+                                                Rectangle()
+                                                    .fill(Color.white.opacity(0.35))
+                                                    .frame(width: 2, height: 8)
+                                                    .offset(x: geometry.size.width * CGFloat(notchTime / duration) - 1, y: 0)
+                                            }
+                                        }
+                                    }
+                                    
+                                    // Slider thumb - big obvious circle
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color.white)
+                                            .frame(width: 32, height: 32)
+                                            .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
+                                    }
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Circle())
+                                    .offset(x: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) - 24 : -24)
+                                    .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onChanged { value in
+                                                isDragging = true
+                                                isSeeking = true
+                                                let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                                currentTime = newValue * duration
+                                            }
+                                            .onEnded { value in
+                                                let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                                currentTime = newValue * duration
+                                                seekToTime(currentTime)
+                                                // Keep isDragging true until seek completes
+                                            }
+                                    )
+                                    .onTapGesture { location in
+                                        isSeeking = true
+                                        let newValue = max(0, min(1, Double(location.x / geometry.size.width)))
+                                        currentTime = newValue * duration
+                                        seekToTime(currentTime)
                                     }
                                 }
                             }
+                            .frame(height: 44)
+                            .padding(.horizontal, 20)
+                        }
+                        .padding(.bottom, 12)
+                        
+                        // Controls: Play/Pause and Skip buttons
+                        HStack(spacing: 20) {
+                            // Play/Pause button - larger with liquid glass
+                            Button(action: {
+                                togglePlayPause()
+                            }) {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 32, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 64, height: 64)
+                                    .background(
+                                        ZStack {
+                                            // Liquid glass effect
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .fill(.ultraThinMaterial)
+                                            
+                                            // Subtle border
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .stroke(
+                                                    LinearGradient(
+                                                        gradient: Gradient(colors: [
+                                                            Color.white.opacity(0.3),
+                                                            Color.white.opacity(0.1)
+                                                        ]),
+                                                        startPoint: .topLeading,
+                                                        endPoint: .bottomTrailing
+                                                    ),
+                                                    lineWidth: 1
+                                                )
+                                        }
+                                    )
+                            }
                             
-                            // Slider thumb - big obvious circle
-                            ZStack {
-                                Circle()
-                                    .fill(Color.white)
-                                    .frame(width: 32, height: 32)
-                                    .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
-                            }
-                            .frame(width: 48, height: 48)
-                            .contentShape(Circle())
-                            .offset(x: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) - 24 : -24)
-                            .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        isDragging = true
-                                        isSeeking = true
-                                        let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
-                                        currentTime = newValue * duration
+                            // 1m button
+                            Button(action: {
+                                skipForward(minutes: 1)
+                            }) {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "forward.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("1m")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: 64, height: 64)
+                                .background(
+                                    ZStack {
+                                        // Liquid glass effect
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        
+                                        // Subtle border
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .stroke(
+                                                LinearGradient(
+                                                    gradient: Gradient(colors: [
+                                                        Color.white.opacity(0.3),
+                                                        Color.white.opacity(0.1)
+                                                    ]),
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1
+                                            )
                                     }
-                                    .onEnded { value in
-                                        let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
-                                        currentTime = newValue * duration
-                                        seekToTime(currentTime)
-                                        // Keep isDragging true until seek completes
+                                )
+                            }
+                            
+                            // 15m button
+                            Button(action: {
+                                skipForward(minutes: 15)
+                            }) {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "forward.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("15m")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: 64, height: 64)
+                                .background(
+                                    ZStack {
+                                        // Liquid glass effect
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        
+                                        // Subtle border
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .stroke(
+                                                LinearGradient(
+                                                    gradient: Gradient(colors: [
+                                                        Color.white.opacity(0.3),
+                                                        Color.white.opacity(0.1)
+                                                    ]),
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1
+                                            )
                                     }
-                            )
-                            .onTapGesture { location in
-                                isSeeking = true
-                                let newValue = max(0, min(1, Double(location.x / geometry.size.width)))
-                                currentTime = newValue * duration
-                                seekToTime(currentTime)
+                                )
+                            }
+                            
+                            // 30m button
+                            Button(action: {
+                                skipForward(minutes: 30)
+                            }) {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "forward.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("30m")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: 64, height: 64)
+                                .background(
+                                    ZStack {
+                                        // Liquid glass effect
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        
+                                        // Subtle border
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .stroke(
+                                                LinearGradient(
+                                                    gradient: Gradient(colors: [
+                                                        Color.white.opacity(0.3),
+                                                        Color.white.opacity(0.1)
+                                                    ]),
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1
+                                            )
+                                    }
+                                )
                             }
                         }
-                    }
-                    .frame(height: 44)
-                    .padding(.horizontal, 20)
-                }
-                
-                // Controls: Play/Pause and Skip buttons
-                HStack(spacing: 20) {
-                    // Play/Pause button
-                    Button(action: {
-                        togglePlayPause()
-                    }) {
-                        Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 44))
-                            .foregroundColor(.white)
-                    }
-                    
-                    // Skip forward buttons
-                    Button(action: {
-                        skipForward(minutes: 15)
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "forward.fill")
-                            Text("15m")
-                        }
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .background(Color.white.opacity(0.2))
-                        .cornerRadius(8)
-                    }
-                    
-                    Button(action: {
-                        skipForward(minutes: 30)
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "forward.fill")
-                            Text("30m")
-                        }
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .background(Color.white.opacity(0.2))
-                        .cornerRadius(8)
+                        .padding(.top, 20)
+                        .padding(.bottom, screenGeometry.size.height * 0.10)
                     }
                 }
-                .padding(.vertical, 20)
             }
-            
         }
         .ignoresSafeArea(.all)
         .statusBar(hidden: true)
@@ -1277,10 +1384,17 @@ struct VideoPlayerDetailView: View {
         if let playerItem = playerItem {
             let duration = playerItem.duration
             if duration.isValid && !duration.isIndefinite {
-                // Snap to nearest 15-minute notch
                 let newTimeSeconds = min(newTime.seconds, duration.seconds)
-                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
-                let finalTime = min(snappedSeconds, duration.seconds)
+                
+                // Only snap to nearest 15-minute notch for 15m and 30m buttons
+                let finalTime: Double
+                if minutes == 15 || minutes == 30 {
+                    let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+                    finalTime = min(snappedSeconds, duration.seconds)
+                } else {
+                    // For 1m button, skip exactly the requested amount
+                    finalTime = newTimeSeconds
+                }
                 
                 let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
                 let seekTimeSeconds = seekTime.seconds
@@ -1300,11 +1414,17 @@ struct VideoPlayerDetailView: View {
                     }
                 }
             } else {
-                // Snap to nearest 15-minute notch
-                let newTimeSeconds = newTime.seconds
-                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+                // Only snap to nearest 15-minute notch for 15m and 30m buttons
+                let finalTime: Double
+                if minutes == 15 || minutes == 30 {
+                    let snappedSeconds = round(newTime.seconds / 900) * 900 // Round to nearest 15 minutes
+                    finalTime = snappedSeconds
+                } else {
+                    // For 1m button, skip exactly the requested amount
+                    finalTime = newTime.seconds
+                }
                 
-                let seekTime = CMTime(seconds: snappedSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
                 let seekTimeSeconds = seekTime.seconds
                 
                 // Animate the circle to the new position
@@ -1322,11 +1442,17 @@ struct VideoPlayerDetailView: View {
                 }
             }
         } else {
-            // Snap to nearest 15-minute notch
-            let newTimeSeconds = newTime.seconds
-            let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
+            // Only snap to nearest 15-minute notch for 15m and 30m buttons
+            let finalTime: Double
+            if minutes == 15 || minutes == 30 {
+                let snappedSeconds = round(newTime.seconds / 900) * 900 // Round to nearest 15 minutes
+                finalTime = snappedSeconds
+            } else {
+                // For 1m button, skip exactly the requested amount
+                finalTime = newTime.seconds
+            }
             
-            let seekTime = CMTime(seconds: snappedSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
             let seekTimeSeconds = seekTime.seconds
             
             // Animate the circle to the new position
