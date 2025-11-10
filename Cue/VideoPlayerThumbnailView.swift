@@ -42,7 +42,7 @@ final class PreviewContainerView: UIView {
     
     private func commonInit() {
         clipsToBounds = true
-        layer.cornerRadius = 3
+        layer.cornerRadius = 10
         layer.cornerCurve = .continuous
         
         playerLayer.videoGravity = .resizeAspectFill

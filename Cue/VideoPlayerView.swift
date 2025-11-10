@@ -40,6 +40,9 @@ struct VideoPlayerView: View {
     @StateObject private var viewModel = VideoPlayerViewModel()
     @State private var selectedVideo: VideoItem?
     @State private var showVideoPicker = false
+    @State private var showPlusButton = true
+    @State private var isDismissing = false
+    @Namespace private var videoNamespace
     
     var body: some View {
         NavigationStack {
@@ -81,6 +84,10 @@ struct VideoPlayerView: View {
                                         height: itemHeight
                                     ) {
                                         selectedVideo = video
+                                        // Hide plus button after fade-in animation completes
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                            showPlusButton = false
+                                        }
                                     }
                                     .id(video.id)
                                 }
@@ -92,32 +99,46 @@ struct VideoPlayerView: View {
             }
             .background(Color.clear)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        showVideoPicker = true
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title2)
+                if showPlusButton || isDismissing {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button {
+                            showVideoPicker = true
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title2)
+                        }
                     }
+                }
+            }
+            .overlay {
+                // Expanded video player overlay - covers everything including navigation bar
+                if let selectedVideo = selectedVideo {
+                    VideoPlayerExpandedView(
+                        video: selectedVideo,
+                        allVideos: viewModel.videos,
+                        namespace: videoNamespace,
+                        isDismissing: $isDismissing,
+                        onDismiss: {
+                            self.selectedVideo = nil
+                            self.isDismissing = false
+                            // Show plus button immediately when dismissed
+                            self.showPlusButton = true
+                        },
+                        onVideoEnd: {
+                            // Find current video index
+                            if let currentIndex = viewModel.videos.firstIndex(where: { $0.id == selectedVideo.id }) {
+                                // Get next video index (loop back to start if last)
+                                let nextIndex = (currentIndex + 1) % viewModel.videos.count
+                                self.selectedVideo = viewModel.videos[nextIndex]
+                            }
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(1000) // Ensure it's on top of everything
                 }
             }
             .sheet(isPresented: $showVideoPicker) {
                 CustomVideoPickerView(selectedVideos: $viewModel.videos)
-            }
-            .fullScreenCover(item: $selectedVideo) { video in
-                VideoPlayerDetailView(
-                    video: video,
-                    allVideos: viewModel.videos,
-                    onVideoEnd: {
-                        // Find current video index
-                        if let currentVideo = selectedVideo,
-                           let currentIndex = viewModel.videos.firstIndex(where: { $0.id == currentVideo.id }) {
-                            // Get next video index (loop back to start if last)
-                            let nextIndex = (currentIndex + 1) % viewModel.videos.count
-                            selectedVideo = viewModel.videos[nextIndex]
-                        }
-                    }
-                )
             }
             .onChange(of: selectedVideo) { oldValue, newValue in
                 // When a new video is selected, stop any currently playing video
@@ -138,11 +159,11 @@ struct ShimmerView: View {
     var body: some View {
         ZStack {
             // Base gray background
-            RoundedRectangle(cornerRadius: 3, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.gray.opacity(0.2))
             
             // Shimmer gradient overlay
-            RoundedRectangle(cornerRadius: 3, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
                     LinearGradient(
                         gradient: Gradient(stops: [
@@ -180,19 +201,19 @@ struct VideoThumbnailView: View {
                     )
                     .allowsHitTesting(false)
                     .frame(width: width, height: height)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else if let thumbnail = video.thumbnail {
                     // Fallback to static thumbnail
                     Image(uiImage: thumbnail)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .frame(width: width, height: height)
-                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
                     // Shimmer effect while loading
                     ShimmerView()
                         .frame(width: width, height: height)
-                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 
                 // Duration overlay in bottom right
@@ -340,6 +361,1064 @@ struct BlurredBackgroundVideoView: UIViewRepresentable {
             playerLayer?.frame = CGRect(x: x, y: y, width: scaledWidth, height: scaledHeight)
             blurEffectView?.frame = bounds
         }
+    }
+}
+
+struct VideoPlayerExpandedView: View {
+    let video: VideoItem
+    let allVideos: [VideoItem]
+    let namespace: Namespace.ID
+    @Binding var isDismissing: Bool
+    let onDismiss: () -> Void
+    let onVideoEnd: () -> Void
+    @State private var player: AVPlayer?
+    @State private var playerItem: AVPlayerItem?
+    @State private var timeObserver: Any?
+    @State private var observer: PlayerObserver?
+    @State private var observerAdded = false
+    @State private var rateObserver: NSKeyValueObservation?
+    @State private var isPlaying = false
+    @State private var currentTime: Double = 0
+    @State private var duration: Double = 0
+    @State private var isDragging = false
+    @State private var isSeeking = false
+    @State private var wasPlayingBeforeBackground = false
+    @State private var userPausedFromLockScreen = false
+    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @State private var keepAliveTimer: Timer?
+    @State private var thumbnailUpdateTimer: Timer?
+    @State private var currentThumbnail: UIImage?
+    @State private var playerOpacity: Double = 0
+    
+    class PlayerObserver: NSObject {
+        var onStatusChange: (() -> Void)?
+        
+        override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
+            if keyPath == "status" {
+                onStatusChange?()
+            }
+        }
+    }
+    
+    var body: some View {
+        GeometryReader { screenGeometry in
+            ZStack {
+                // Blurred background
+                if let player = player {
+                    BlurredBackgroundVideoView(player: player)
+                        .ignoresSafeArea()
+                } else {
+                    // Fallback blur background
+                    Color.black
+                        .ignoresSafeArea()
+                }
+                
+                // Video player and controls
+                VStack(spacing: 0) {
+                    // Video player container
+                    ZStack {
+                        if let player = player {
+                            CustomVideoPlayerView(player: player)
+                                .padding(12)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        } else {
+                            // Placeholder while loading
+                            ProgressView()
+                                .tint(.white)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    
+                    Spacer()
+                    
+                    // Controls section at the bottom
+                    VStack(spacing: 0) {
+                        // Custom scrubber
+                        VStack(spacing: 0) {
+                            // Scrubber slider
+                            GeometryReader { geometry in
+                                ZStack(alignment: .leading) {
+                                    // Background track with rounded ends
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(Color.white.opacity(0.3))
+                                        .frame(height: 8)
+                                    
+                                    // Progress track with rounded ends - animates with circle
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(Color.white)
+                                        .frame(width: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) : 0, height: 8)
+                                        .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                                    
+                                    // Notches for every 15 minutes (skip the start)
+                                    if duration > 0 {
+                                        ForEach(1..<Int(duration / 900) + 1, id: \.self) { notchIndex in
+                                            let notchTime = Double(notchIndex * 900) // 15 minutes = 900 seconds
+                                            if notchTime <= duration {
+                                                Rectangle()
+                                                    .fill(Color.white.opacity(0.35))
+                                                    .frame(width: 2, height: 8)
+                                                    .offset(x: geometry.size.width * CGFloat(notchTime / duration) - 1, y: 0)
+                                            }
+                                        }
+                                    }
+                                    
+                                    // Slider thumb - big obvious circle
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color.white)
+                                            .frame(width: 32, height: 32)
+                                            .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
+                                    }
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Circle())
+                                    .offset(x: duration > 0 ? geometry.size.width * CGFloat(currentTime / duration) - 24 : -24)
+                                    .animation(isDragging || isSeeking ? nil : .easeOut(duration: 0.2), value: currentTime)
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onChanged { value in
+                                                isDragging = true
+                                                isSeeking = true
+                                                let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                                currentTime = newValue * duration
+                                            }
+                                            .onEnded { value in
+                                                let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
+                                                currentTime = newValue * duration
+                                                seekToTime(currentTime)
+                                            }
+                                    )
+                                    .onTapGesture { location in
+                                        isSeeking = true
+                                        let newValue = max(0, min(1, Double(location.x / geometry.size.width)))
+                                        currentTime = newValue * duration
+                                        seekToTime(currentTime)
+                                    }
+                                }
+                            }
+                            .frame(height: 44)
+                            .padding(.horizontal, 20)
+                        }
+                        .padding(.bottom, 12)
+                        
+                        // Controls: Play/Pause and Skip buttons
+                        HStack(spacing: 20) {
+                            // Play/Pause button
+                            Button(action: {
+                                togglePlayPause()
+                            }) {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 32, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 64, height: 64)
+                                    .background(
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .fill(.ultraThinMaterial)
+                                            
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .stroke(
+                                                    LinearGradient(
+                                                        gradient: Gradient(colors: [
+                                                            Color.white.opacity(0.3),
+                                                            Color.white.opacity(0.1)
+                                                        ]),
+                                                        startPoint: .topLeading,
+                                                        endPoint: .bottomTrailing
+                                                    ),
+                                                    lineWidth: 1
+                                                )
+                                        }
+                                    )
+                            }
+                            
+                            // 1m button
+                            Button(action: {
+                                skipForward(minutes: 1)
+                            }) {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "forward.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("1m")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: 64, height: 64)
+                                .background(
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .stroke(
+                                                LinearGradient(
+                                                    gradient: Gradient(colors: [
+                                                        Color.white.opacity(0.3),
+                                                        Color.white.opacity(0.1)
+                                                    ]),
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1
+                                            )
+                                    }
+                                )
+                            }
+                            
+                            // 15m button
+                            Button(action: {
+                                skipForward(minutes: 15)
+                            }) {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "forward.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("15m")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: 64, height: 64)
+                                .background(
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .stroke(
+                                                LinearGradient(
+                                                    gradient: Gradient(colors: [
+                                                        Color.white.opacity(0.3),
+                                                        Color.white.opacity(0.1)
+                                                    ]),
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1
+                                            )
+                                    }
+                                )
+                            }
+                            
+                            // 30m button
+                            Button(action: {
+                                skipForward(minutes: 30)
+                            }) {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "forward.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("30m")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: 64, height: 64)
+                                .background(
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .stroke(
+                                                LinearGradient(
+                                                    gradient: Gradient(colors: [
+                                                        Color.white.opacity(0.3),
+                                                        Color.white.opacity(0.1)
+                                                    ]),
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1
+                                            )
+                                    }
+                                )
+                            }
+                        }
+                        .padding(.top, 20)
+                        .padding(.bottom, screenGeometry.size.height * 0.10)
+                    }
+                }
+            }
+            .opacity(playerOpacity)
+        }
+        .ignoresSafeArea(.all)
+        .statusBar(hidden: !isDismissing)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    if value.translation.height > 0 {
+                        // Show status bar and plus button immediately when swiping starts
+                        if !isDismissing {
+                            isDismissing = true
+                        }
+                        // Smoothly fade out as user drags down
+                        let progress = min(1.0, value.translation.height / 200)
+                        playerOpacity = 1.0 - progress
+                    }
+                }
+                .onEnded { value in
+                    if value.translation.height > 100 {
+                        // Dismiss - pause player and fade out everything
+                        player?.pause()
+                        withAnimation(.easeIn(duration: 0.3)) {
+                            playerOpacity = 0
+                        }
+                        stopPlayerImmediately()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            onDismiss()
+                        }
+                    } else {
+                        // Spring back if not enough drag
+                        isDismissing = false
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            playerOpacity = 1.0
+                        }
+                    }
+                }
+        )
+        .onAppear {
+            // Start playing immediately
+            setupAudioSession()
+            setupPlayer()
+            
+            // Fade in everything together
+            playerOpacity = 0
+            withAnimation(.easeOut(duration: 0.3)) {
+                playerOpacity = 1.0
+            }
+            
+            do {
+                try AVAudioSession.sharedInstance().setActive(true, options: [])
+            } catch {
+                print("Failed to activate audio session on appear: \(error)")
+            }
+        }
+        .onDisappear {
+            stopPlayerImmediately()
+            print("VideoPlayerExpandedView disappeared - stopped playback")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if let player = player {
+                wasPlayingBeforeBackground = (player.rate > 0)
+                userPausedFromLockScreen = false
+                
+                let taskID = UIApplication.shared.beginBackgroundTask {
+                    if self.backgroundTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                        self.backgroundTaskID = .invalid
+                    }
+                }
+                backgroundTaskID = taskID
+                
+                do {
+                    let audioSession = AVAudioSession.sharedInstance()
+                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                    try audioSession.setActive(true, options: [])
+                } catch {
+                    print("Failed to keep audio session active: \(error)")
+                }
+                
+                generateThumbnailFromCurrentTime()
+                updateNowPlayingInfo()
+                
+                if wasPlayingBeforeBackground {
+                    player.rate = 1.0
+                    player.play()
+                    
+                    DispatchQueue.main.async {
+                        if self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                            if let p = self.player, p.rate == 0 {
+                                p.play()
+                                p.rate = 1.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            do {
+                let audioSession = AVAudioSession.sharedInstance()
+                try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                try audioSession.setActive(true, options: [])
+            } catch {
+                print("Failed to keep audio session active in background: \(error)")
+            }
+            
+            updateNowPlayingInfo()
+            
+            if let player = player, wasPlayingBeforeBackground, !userPausedFromLockScreen {
+                player.play()
+                player.rate = 1.0
+                
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+                    if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
+                        if p.rate == 0 {
+                            p.play()
+                            p.rate = 1.0
+                        }
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
+                        if p.rate == 0 {
+                            p.play()
+                            p.rate = 1.0
+                        }
+                    }
+                }
+            }
+            
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if self.backgroundTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                    self.backgroundTaskID = .invalid
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            updateNowPlayingInfo()
+        }
+    }
+    
+    // Include all the same helper methods from VideoPlayerDetailView
+    private func stopPlayerImmediately() {
+        print("Stopping player IMMEDIATELY - no delay")
+        
+        if self.observerAdded, let observer = self.observer, let playerItem = self.playerItem {
+            playerItem.removeObserver(observer, forKeyPath: "status")
+            self.observer = nil
+            self.observerAdded = false
+        }
+        
+        if let player = self.player {
+            player.pause()
+            player.rate = 0.0
+            player.replaceCurrentItem(with: nil)
+        }
+        
+        VideoPlayerManager.shared.stopCurrentPlayer()
+        
+        if let timeObserver = self.timeObserver {
+            self.player?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        
+        self.rateObserver?.invalidate()
+        self.rateObserver = nil
+        
+        self.keepAliveTimer?.invalidate()
+        self.keepAliveTimer = nil
+        self.thumbnailUpdateTimer?.invalidate()
+        self.thumbnailUpdateTimer = nil
+        
+        let commandCenter = MPRemoteCommandCenter.shared()
+        commandCenter.playCommand.removeTarget(nil)
+        commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.stopCommand.removeTarget(nil)
+        commandCenter.skipForwardCommand.removeTarget(nil)
+        commandCenter.skipBackwardCommand.removeTarget(nil)
+        
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        
+        self.wasPlayingBeforeBackground = false
+        self.userPausedFromLockScreen = false
+    }
+    
+    private func setupAudioSession() {
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+            try audioSession.setActive(true)
+            print("Audio session configured successfully for background playback")
+        } catch let error as NSError {
+            print("Failed to setup audio session: \(error.localizedDescription)")
+        }
+    }
+    
+    private func observePlayerRate() {
+        guard let player = player else { return }
+        
+        rateObserver = player.observe(\.rate, options: [.new, .initial]) { player, _ in
+            DispatchQueue.main.async {
+                self.isPlaying = player.rate > 0
+                self.updateNowPlayingInfo()
+                
+                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                    player.play()
+                    player.rate = 1.0
+                    
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true, options: [])
+                    } catch {
+                        print("Failed to reactivate audio session: \(error)")
+                    }
+                }
+            }
+        }
+        
+        startKeepAliveTimer()
+    }
+    
+    private func startKeepAliveTimer() {
+        keepAliveTimer?.invalidate()
+        
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+            guard let player = self.player else {
+                return
+            }
+            
+            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen else {
+                return
+            }
+            
+            if player.rate == 0 {
+                player.play()
+                player.rate = 1.0
+                
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true, options: [])
+                } catch {
+                }
+            } else if player.rate < 1.0 {
+                player.rate = 1.0
+            }
+        }
+        
+        RunLoop.main.add(keepAliveTimer!, forMode: .common)
+    }
+    
+    private func stopKeepAliveTimer() {
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
+    }
+    
+    private func setupRemoteCommandCenter() {
+        let commandCenter = MPRemoteCommandCenter.shared()
+        
+        commandCenter.playCommand.removeTarget(nil)
+        commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.stopCommand.removeTarget(nil)
+        commandCenter.skipForwardCommand.removeTarget(nil)
+        commandCenter.skipBackwardCommand.removeTarget(nil)
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
+        
+        commandCenter.playCommand.isEnabled = true
+        commandCenter.pauseCommand.isEnabled = true
+        commandCenter.stopCommand.isEnabled = true
+        
+        commandCenter.skipForwardCommand.isEnabled = true
+        commandCenter.skipBackwardCommand.isEnabled = true
+        commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 900)]
+        commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 900)]
+        
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.isEnabled = true
+        
+        commandCenter.playCommand.addTarget { _ in
+            self.userPausedFromLockScreen = false
+            self.wasPlayingBeforeBackground = true
+            self.player?.play()
+            self.isPlaying = true
+            self.updateNowPlayingInfo()
+            return .success
+        }
+        
+        commandCenter.pauseCommand.addTarget { _ in
+            self.userPausedFromLockScreen = true
+            self.wasPlayingBeforeBackground = false
+            self.player?.pause()
+            self.isPlaying = false
+            self.updateNowPlayingInfo()
+            return .success
+        }
+        
+        commandCenter.stopCommand.addTarget { _ in
+            self.player?.pause()
+            self.isPlaying = false
+            self.updateNowPlayingInfo()
+            return .success
+        }
+        
+        commandCenter.skipForwardCommand.addTarget { event in
+            guard let player = self.player else { return .commandFailed }
+            self.skipForward(minutes: 15)
+            return .success
+        }
+        
+        commandCenter.skipBackwardCommand.addTarget { event in
+            guard let player = self.player else { return .commandFailed }
+            self.skipBackward(minutes: 15)
+            return .success
+        }
+        
+        commandCenter.nextTrackCommand.addTarget { _ in
+            guard let player = self.player else { return .commandFailed }
+            self.skipForward(minutes: 15)
+            return .success
+        }
+        
+        commandCenter.previousTrackCommand.addTarget { _ in
+            guard let player = self.player else { return .commandFailed }
+            self.skipBackward(minutes: 15)
+            return .success
+        }
+    }
+    
+    private func updateNowPlayingInfo() {
+        guard let player = player, let playerItem = playerItem else { return }
+        guard playerItem.status == .readyToPlay else { return }
+        
+        var nowPlayingInfo = [String: Any]()
+        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue"
+        
+        let duration = playerItem.duration
+        if duration.isValid && !duration.isIndefinite {
+            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration.seconds
+        }
+        
+        let currentTime = player.currentTime()
+        if currentTime.isValid {
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime.seconds
+        }
+        
+        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = player.rate
+        
+        let thumbnailToUse = currentThumbnail ?? video.thumbnail
+        if let thumbnail = thumbnailToUse {
+            let highResSize = CGSize(width: 1000, height: 1000)
+            let artwork = MPMediaItemArtwork(boundsSize: highResSize) { size in
+                return thumbnail
+            }
+            nowPlayingInfo[MPMediaItemPropertyArtwork] = artwork
+        }
+        
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+    }
+    
+    private func generateThumbnailFromCurrentTime() {
+        guard let player = player,
+              let playerItem = playerItem else {
+            return
+        }
+        
+        let currentTime = player.currentTime()
+        guard currentTime.isValid else { return }
+        
+        let asset = playerItem.asset
+        
+        let imageGenerator = AVAssetImageGenerator(asset: asset)
+        imageGenerator.appliesPreferredTrackTransform = true
+        imageGenerator.requestedTimeToleranceAfter = .zero
+        imageGenerator.requestedTimeToleranceBefore = .zero
+        imageGenerator.maximumSize = CGSize(width: 1000, height: 1000)
+        
+        Task {
+            do {
+                let cgImage = try await imageGenerator.image(at: currentTime).image
+                let thumbnail = UIImage(cgImage: cgImage)
+                
+                await MainActor.run {
+                    self.currentThumbnail = thumbnail
+                    self.updateNowPlayingInfo()
+                }
+            } catch {
+                print("Failed to generate thumbnail: \(error)")
+            }
+        }
+    }
+    
+    private func startThumbnailUpdateTimer() {
+        thumbnailUpdateTimer?.invalidate()
+        generateThumbnailFromCurrentTime()
+        
+        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
+            self.generateThumbnailFromCurrentTime()
+        }
+        
+        if let timer = thumbnailUpdateTimer {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+    
+    private func stopThumbnailUpdateTimer() {
+        thumbnailUpdateTimer?.invalidate()
+        thumbnailUpdateTimer = nil
+    }
+    
+    private func setupPlayer() {
+        if video.url.scheme == "placeholder", let assetIdentifier = video.assetIdentifier {
+            Task {
+                if let actualURL = await loadVideoURL(for: assetIdentifier) {
+                    await MainActor.run {
+                        let playerItem = AVPlayerItem(url: actualURL)
+                        self.playerItem = playerItem
+                        self.player = AVPlayer(playerItem: playerItem)
+                        
+                        VideoPlayerManager.shared.setCurrentPlayer(self.player)
+                        
+                        self.player?.automaticallyWaitsToMinimizeStalling = false
+                        self.player?.allowsExternalPlayback = true
+                        self.player?.isMuted = false
+                        self.player?.volume = 1.0
+                        self.player?.preventsDisplaySleepDuringVideoPlayback = true
+                        
+                        self.setupRemoteCommandCenter()
+                        
+                        NotificationCenter.default.addObserver(
+                            forName: .AVPlayerItemNewErrorLogEntry,
+                            object: playerItem,
+                            queue: .main
+                        ) { _ in
+                            self.updateNowPlayingInfo()
+                        }
+                        
+                        NotificationCenter.default.addObserver(
+                            forName: .AVPlayerItemDidPlayToEndTime,
+                            object: playerItem,
+                            queue: .main
+                        ) { _ in
+                            print("Video ended, playing next video")
+                            self.onVideoEnd()
+                        }
+                        
+                        let playerObserver = PlayerObserver()
+                        playerObserver.onStatusChange = {
+                            self.updateNowPlayingInfo()
+                        }
+                        self.observer = playerObserver
+                        playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
+                        self.observerAdded = true
+                        
+                        self.updateNowPlayingInfo()
+                        self.observePlayerRate()
+                        self.setupTimeObserver()
+                        self.startThumbnailUpdateTimer()
+                        
+                        let durationSeconds = playerItem.duration.seconds
+                        if durationSeconds.isFinite {
+                            self.duration = durationSeconds
+                        }
+                        
+                        self.player?.play()
+                        self.isPlaying = true
+                        self.wasPlayingBeforeBackground = true
+                    }
+                } else {
+                    print("Failed to load video URL for: \(assetIdentifier)")
+                }
+            }
+        } else {
+            let url = video.url
+            let playerItem = AVPlayerItem(url: url)
+            self.playerItem = playerItem
+            player = AVPlayer(playerItem: playerItem)
+            
+            VideoPlayerManager.shared.setCurrentPlayer(player)
+            
+            player?.automaticallyWaitsToMinimizeStalling = false
+            player?.allowsExternalPlayback = true
+            player?.isMuted = false
+            player?.volume = 1.0
+            player?.preventsDisplaySleepDuringVideoPlayback = true
+            
+            setupRemoteCommandCenter()
+            
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemNewErrorLogEntry,
+                object: playerItem,
+                queue: .main
+            ) { _ in
+                self.updateNowPlayingInfo()
+            }
+            
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: playerItem,
+                queue: .main
+            ) { _ in
+                print("Video ended, playing next video")
+                self.onVideoEnd()
+            }
+            
+            let playerObserver = PlayerObserver()
+            playerObserver.onStatusChange = {
+                self.updateNowPlayingInfo()
+            }
+            self.observer = playerObserver
+            playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
+            self.observerAdded = true
+            
+            updateNowPlayingInfo()
+            observePlayerRate()
+            setupTimeObserver()
+            startThumbnailUpdateTimer()
+            
+            let durationSeconds = playerItem.duration.seconds
+            if durationSeconds.isFinite {
+                self.duration = durationSeconds
+            }
+            
+            player?.play()
+            isPlaying = true
+            wasPlayingBeforeBackground = true
+        }
+    }
+    
+    private func setupTimeObserver() {
+        guard let player = player else { return }
+        
+        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            guard !self.isDragging && !self.isSeeking else { return }
+            self.currentTime = time.seconds
+            
+            if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
+                self.duration = playerItem.duration.seconds
+            }
+            
+            self.isPlaying = player.rate > 0
+        }
+    }
+    
+    private func togglePlayPause() {
+        guard let player = player else { return }
+        
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+            wasPlayingBeforeBackground = false
+        } else {
+            player.play()
+            isPlaying = true
+            wasPlayingBeforeBackground = true
+        }
+        updateNowPlayingInfo()
+    }
+    
+    private func seekToTime(_ time: Double) {
+        guard let player = player else { return }
+        
+        let seekTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        player.seek(to: seekTime) { completed in
+            if completed {
+                self.currentTime = time
+                self.isDragging = false
+                self.isSeeking = false
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+    
+    private func skipBackward(minutes: Int) {
+        guard let player = player else { return }
+        
+        let currentTime = player.currentTime()
+        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
+        var newTime = CMTimeSubtract(currentTime, skipInterval)
+        
+        if CMTimeCompare(newTime, CMTime.zero) < 0 {
+            newTime = CMTime.zero
+        }
+        
+        if let playerItem = playerItem {
+            let duration = playerItem.duration
+            if duration.isValid && !duration.isIndefinite {
+                let newTimeSeconds = max(newTime.seconds, 0)
+                let snappedSeconds = round(newTimeSeconds / 900) * 900
+                let finalTime = max(snappedSeconds, 0)
+                
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            } else {
+                let newTimeSeconds = max(newTime.seconds, 0)
+                let snappedSeconds = round(newTimeSeconds / 900) * 900
+                let finalTime = max(snappedSeconds, 0)
+                
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            }
+        } else {
+            let newTimeSeconds = max(newTime.seconds, 0)
+            let snappedSeconds = round(newTimeSeconds / 900) * 900
+            let finalTime = max(snappedSeconds, 0)
+            
+            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+            let seekTimeSeconds = seekTime.seconds
+            
+            isSeeking = true
+            withAnimation(.easeOut(duration: 0.3)) {
+                self.currentTime = seekTimeSeconds
+            }
+            
+            player.seek(to: seekTime) { completed in
+                if completed {
+                    self.currentTime = seekTimeSeconds
+                    self.isSeeking = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+    
+    private func skipForward(minutes: Int) {
+        guard let player = player else { return }
+        
+        let currentTime = player.currentTime()
+        let currentTimeSeconds = currentTime.seconds
+        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
+        var newTime = CMTimeAdd(currentTime, skipInterval)
+        
+        if let playerItem = playerItem {
+            let duration = playerItem.duration
+            if duration.isValid && !duration.isIndefinite {
+                let durationSeconds = duration.seconds
+                
+                let targetTimeSeconds: Double
+                if minutes == 15 || minutes == 30 {
+                    let newTimeSeconds = newTime.seconds
+                    let snappedSeconds = round(newTimeSeconds / 900) * 900
+                    targetTimeSeconds = min(snappedSeconds, durationSeconds)
+                } else {
+                    targetTimeSeconds = min(newTime.seconds, durationSeconds)
+                }
+                
+                let timeRemaining = durationSeconds - currentTimeSeconds
+                let skipAmount = Double(minutes * 60)
+                
+                if timeRemaining <= skipAmount || targetTimeSeconds >= durationSeconds {
+                    onVideoEnd()
+                    return
+                }
+                
+                let seekTime = CMTime(seconds: targetTimeSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            } else {
+                let finalTime: Double
+                if minutes == 15 || minutes == 30 {
+                    let snappedSeconds = round(newTime.seconds / 900) * 900
+                    finalTime = snappedSeconds
+                } else {
+                    finalTime = newTime.seconds
+                }
+                
+                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                let seekTimeSeconds = seekTime.seconds
+                
+                isSeeking = true
+                withAnimation(.easeOut(duration: 0.3)) {
+                    self.currentTime = seekTimeSeconds
+                }
+                
+                player.seek(to: seekTime) { completed in
+                    if completed {
+                        self.currentTime = seekTimeSeconds
+                        self.isSeeking = false
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            }
+        } else {
+            let finalTime: Double
+            if minutes == 15 || minutes == 30 {
+                let snappedSeconds = round(newTime.seconds / 900) * 900
+                finalTime = snappedSeconds
+            } else {
+                finalTime = newTime.seconds
+            }
+            
+            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+            let seekTimeSeconds = seekTime.seconds
+            
+            isSeeking = true
+            withAnimation(.easeOut(duration: 0.3)) {
+                self.currentTime = seekTimeSeconds
+            }
+            
+            player.seek(to: seekTime) { completed in
+                if completed {
+                    self.currentTime = seekTimeSeconds
+                    self.isSeeking = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+    
+    private func loadVideoURL(for identifier: String) async -> URL? {
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        guard let asset = fetchResult.firstObject else {
+            print("Asset not found for identifier: \(identifier)")
+            return nil
+        }
+        
+        var videoURL: URL?
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic
+        
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            PHImageManager.default().requestAVAsset(
+                forVideo: asset,
+                options: options
+            ) { avAsset, _, info in
+                if let info = info {
+                    if let error = info[PHImageErrorKey] as? Error {
+                        print("Error loading video: \(error.localizedDescription)")
+                    }
+                }
+                
+                if let urlAsset = avAsset as? AVURLAsset {
+                    videoURL = urlAsset.url
+                    print("Successfully loaded video URL: \(urlAsset.url)")
+                } else {
+                    print("Failed to get URL from AVAsset")
+                }
+                
+                continuation.resume()
+            }
+        }
+        
+        return videoURL
     }
 }
 
