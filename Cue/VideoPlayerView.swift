@@ -640,8 +640,85 @@ struct VideoPlayerDetailView: View {
                 // Update when app comes to foreground
                 updateNowPlayingInfo()
             }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
+                handleAudioInterruption(notification: notification)
+            }
         }
-    
+
+    private func handleAudioInterruption(notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+            return
+        }
+
+        print("Audio interruption notification received: \(type == .began ? "began" : "ended")")
+
+        switch type {
+        case .began:
+            // Audio session was interrupted (phone call, Siri, other app's audio)
+            print("Audio interruption began - tracking playback state")
+
+            // The player will automatically pause, but we need to track that we were playing
+            if let player = player, player.rate > 0 {
+                wasPlayingBeforeBackground = true
+                print("Was playing before interruption, will resume after")
+            }
+
+        case .ended:
+            // Audio interruption ended - this is the critical fix
+            print("Audio interruption ended - restoring audio session")
+
+            // CRITICAL: Reactivate audio session with full configuration
+            // This is what was missing - the audio session must be fully reconfigured
+            do {
+                let audioSession = AVAudioSession.sharedInstance()
+
+                // Reapply the category, mode, and options
+                try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+
+                // Reactivate the session
+                try audioSession.setActive(true, options: [])
+
+                print("✓ Audio session reactivated successfully after interruption")
+            } catch {
+                print("✗ Failed to reactivate audio session after interruption: \(error)")
+            }
+
+            // Check if we should resume playback
+            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+
+                // Resume playback if the system says we should AND we were playing before AND user didn't pause
+                if options.contains(.shouldResume) && wasPlayingBeforeBackground && !userPausedFromLockScreen {
+                    // Give the audio session a moment to fully activate
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        self.player?.play()
+                        self.isPlaying = true
+                        self.updateNowPlayingInfo()
+                        print("✓ Resumed playback after interruption")
+                    }
+                } else {
+                    print("Not resuming: shouldResume=\(options.contains(.shouldResume)), wasPlaying=\(wasPlayingBeforeBackground), userPaused=\(userPausedFromLockScreen)")
+                }
+            } else {
+                // No options provided - try to resume anyway if we were playing
+                if wasPlayingBeforeBackground && !userPausedFromLockScreen {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        self.player?.play()
+                        self.isPlaying = true
+                        self.updateNowPlayingInfo()
+                        print("✓ Resumed playback after interruption (no options)")
+                    }
+                }
+            }
+
+        @unknown default:
+            print("Unknown audio interruption type")
+            break
+        }
+    }
+
     private func stopPlayerImmediately() {
         print("Stopping player IMMEDIATELY - no delay")
         
@@ -727,18 +804,23 @@ struct VideoPlayerDetailView: View {
                 // CRITICAL: If player stops and we were playing before, auto-resume IMMEDIATELY
                 // This must work even during the transition to background
                 if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                    // IMPROVED: Fully reconfigure audio session before resuming
+                    do {
+                        let audioSession = AVAudioSession.sharedInstance()
+                        // Reapply category and mode to ensure proper configuration
+                        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                        // Reactivate the session
+                        try audioSession.setActive(true, options: [])
+                        print("Audio session reconfigured in rate observer")
+                    } catch {
+                        print("Failed to reactivate audio session in rate observer: \(error)")
+                    }
+
                     // Resume IMMEDIATELY - no delay, no state check
                     player.play()
-                    
+
                     // Force rate to 1.0 to ensure it stays playing
                     player.rate = 1.0
-                    
-                    // Also ensure audio session is active
-                    do {
-                        try AVAudioSession.sharedInstance().setActive(true, options: [])
-                    } catch {
-                        print("Failed to reactivate audio session: \(error)")
-                    }
                 }
             }
         }
@@ -765,15 +847,17 @@ struct VideoPlayerDetailView: View {
             
             // If player rate dropped to 0, immediately resume
             if player.rate == 0 {
-                player.play()
-                player.rate = 1.0
-                
-                // Ensure audio session is active
+                // Fully reconfigure audio session before resuming
                 do {
-                    try AVAudioSession.sharedInstance().setActive(true, options: [])
+                    let audioSession = AVAudioSession.sharedInstance()
+                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                    try audioSession.setActive(true, options: [])
                 } catch {
                     // Silent fail - just keep trying
                 }
+
+                player.play()
+                player.rate = 1.0
             } else if player.rate < 1.0 {
                 // If rate is not 1.0, force it to 1.0
                 player.rate = 1.0
