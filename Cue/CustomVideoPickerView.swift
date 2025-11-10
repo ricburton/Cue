@@ -117,15 +117,15 @@ struct VideoPickerThumbnailView: View {
                         VideoPlayerThumbnailView(assetIdentifier: assetIdentifier, size: CGSize(width: size, height: size))
                             .allowsHitTesting(false)
                             .frame(width: size, height: size)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                     } else if let thumbnail = video.thumbnail {
                         Image(uiImage: thumbnail)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
                             .frame(width: size, height: size)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                     } else {
-                        RoundedRectangle(cornerRadius: 4)
+                        RoundedRectangle(cornerRadius: 12)
                             .fill(Color.gray.opacity(0.3))
                             .frame(width: size, height: size)
                             .overlay {
@@ -157,7 +157,7 @@ struct VideoPickerThumbnailView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(Color.black.opacity(0.7))
-                            .cornerRadius(4)
+                            .cornerRadius(6)
                             .padding(4)
                     }
                 }
