@@ -778,10 +778,10 @@ struct VideoPlayerExpandedView: View {
             print("VideoPlayerExpandedView disappeared - stopped playback")
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            if let player = player {
-                wasPlayingBeforeBackground = (player.rate > 0)
+            if player != nil {
+                wasPlayingBeforeBackground = wasPlayingBeforeBackground || isPlaying
                 userPausedFromLockScreen = false
-                
+
                 // Stop thumbnail updates when going to background to save resources
                 stopThumbnailUpdateTimer()
                 
@@ -885,10 +885,13 @@ struct VideoPlayerExpandedView: View {
             // Interruption began (microphone, phone call, etc.)
             print("Audio session interruption began")
             isInterrupted = true
-            
+
+            if isPlaying {
+                wasPlayingBeforeBackground = true
+            }
+
             // Pause the player
             if let player = player, player.rate > 0 {
-                wasPlayingBeforeBackground = true
                 player.pause()
                 isPlaying = false
                 updateNowPlayingInfo()
@@ -1900,10 +1903,10 @@ struct VideoPlayerDetailView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
                 // Track if player was playing before going to background
-                if let player = player {
-                    wasPlayingBeforeBackground = (player.rate > 0)
+                if player != nil {
+                    wasPlayingBeforeBackground = wasPlayingBeforeBackground || isPlaying
                     userPausedFromLockScreen = false
-                    
+
                     // Stop thumbnail updates when going to background to save resources
                     stopThumbnailUpdateTimer()
                     
