@@ -94,6 +94,8 @@ struct VideoPlayerView: View {
                             }
                             .padding(padding)
                         }
+                        .scrollDismissesKeyboard(.interactively)
+                        .scrollBounceBehavior(.basedOnSize)
                     }
                 }
             }
@@ -124,12 +126,16 @@ struct VideoPlayerView: View {
                             // Show plus button immediately when dismissed
                             self.showPlusButton = true
                         },
-                        onVideoEnd: {
+                        onVideoEnd: { currentVideo in
                             // Find current video index
-                            if let currentIndex = viewModel.videos.firstIndex(where: { $0.id == selectedVideo.id }) {
+                            if let currentIndex = viewModel.videos.firstIndex(where: { $0.id == currentVideo.id }) {
                                 // Get next video index (loop back to start if last)
                                 let nextIndex = (currentIndex + 1) % viewModel.videos.count
                                 self.selectedVideo = viewModel.videos[nextIndex]
+                                // Hide plus button after fade-in animation completes
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                    self.showPlusButton = false
+                                }
                             }
                         }
                     )
@@ -152,15 +158,52 @@ struct VideoPlayerView: View {
     }
 }
 
-// Shimmer loading effect
+// Shimmer loading effect with sunrise gradients
 struct ShimmerView: View {
+    let videoId: String?
     @State private var phase: CGFloat = 0
+    
+    // Gentle sunrise color palette
+    private static let sunriseColors: [Color] = [
+        Color(red: 1.0, green: 0.95, blue: 0.85), // Soft cream
+        Color(red: 1.0, green: 0.92, blue: 0.80), // Warm peach
+        Color(red: 1.0, green: 0.88, blue: 0.75), // Light coral
+        Color(red: 0.98, green: 0.85, blue: 0.70), // Peach
+        Color(red: 0.95, green: 0.82, blue: 0.65), // Apricot
+        Color(red: 0.92, green: 0.80, blue: 0.60), // Warm orange
+        Color(red: 0.90, green: 0.78, blue: 0.55), // Soft amber
+        Color(red: 0.88, green: 0.75, blue: 0.50), // Golden
+    ]
+    
+    private var gradientColors: [Color] {
+        guard let videoId = videoId else {
+            return [Self.sunriseColors[0], Self.sunriseColors[1]]
+        }
+        
+        // Use video ID to generate a consistent but unique gradient for each video
+        let hash = abs(videoId.hashValue)
+        let colorIndex1 = hash % Self.sunriseColors.count
+        let colorIndex2 = (hash + 1) % Self.sunriseColors.count
+        let colorIndex3 = (hash + 2) % Self.sunriseColors.count
+        
+        return [
+            Self.sunriseColors[colorIndex1],
+            Self.sunriseColors[colorIndex2],
+            Self.sunriseColors[colorIndex3]
+        ]
+    }
     
     var body: some View {
         ZStack {
-            // Base gray background
+            // Base sunrise gradient background
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.gray.opacity(0.2))
+                .fill(
+                    LinearGradient(
+                        gradient: Gradient(colors: gradientColors),
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
             
             // Shimmer gradient overlay
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -168,7 +211,7 @@ struct ShimmerView: View {
                     LinearGradient(
                         gradient: Gradient(stops: [
                             .init(color: .clear, location: 0),
-                            .init(color: .white.opacity(0.3), location: 0.5),
+                            .init(color: .white.opacity(0.2), location: 0.5),
                             .init(color: .clear, location: 1)
                         ]),
                         startPoint: UnitPoint(x: -1 + phase, y: 0),
@@ -189,12 +232,28 @@ struct VideoThumbnailView: View {
     let width: CGFloat
     let height: CGFloat
     let onTap: () -> Void
+    @State private var shouldLoadVideoPreview = false
     
     var body: some View {
         Button(action: onTap) {
             ZStack {
-                // Show video preview if assetIdentifier is available
-                if let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) {
+                // Show static thumbnail first (immediate display)
+                if let thumbnail = video.thumbnail {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: width, height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    // Shimmer effect with sunrise gradient while loading
+                    ShimmerView(videoId: video.id)
+                        .frame(width: width, height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                
+                // Overlay video preview on top when ready (if assetIdentifier is available)
+                // Only load video preview when item appears on screen (lazy loading)
+                if shouldLoadVideoPreview, let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) {
                     VideoPlayerThumbnailView(
                         assetIdentifier: assetIdentifier,
                         size: CGSize(width: width, height: height)
@@ -202,18 +261,6 @@ struct VideoThumbnailView: View {
                     .allowsHitTesting(false)
                     .frame(width: width, height: height)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                } else if let thumbnail = video.thumbnail {
-                    // Fallback to static thumbnail
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: width, height: height)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                } else {
-                    // Shimmer effect while loading
-                    ShimmerView()
-                        .frame(width: width, height: height)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 
                 // Duration overlay in bottom right
@@ -234,6 +281,14 @@ struct VideoThumbnailView: View {
             }
             .frame(width: width, height: height)
             .contentShape(Rectangle())
+            .onAppear {
+                // Load video preview when item appears (no delay for better UX)
+                shouldLoadVideoPreview = true
+            }
+            .onDisappear {
+                // Stop loading video preview when item disappears to save resources
+                shouldLoadVideoPreview = false
+            }
         }
         .buttonStyle(PlainButtonStyle())
     }
@@ -370,7 +425,7 @@ struct VideoPlayerExpandedView: View {
     let namespace: Namespace.ID
     @Binding var isDismissing: Bool
     let onDismiss: () -> Void
-    let onVideoEnd: () -> Void
+    let onVideoEnd: (VideoItem) -> Void
     @State private var player: AVPlayer?
     @State private var playerItem: AVPlayerItem?
     @State private var timeObserver: Any?
@@ -384,11 +439,15 @@ struct VideoPlayerExpandedView: View {
     @State private var isSeeking = false
     @State private var wasPlayingBeforeBackground = false
     @State private var userPausedFromLockScreen = false
-    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @State private var keepAliveTimer: Timer?
     @State private var thumbnailUpdateTimer: Timer?
     @State private var currentThumbnail: UIImage?
     @State private var playerOpacity: Double = 0
+    @State private var isInterrupted = false
+    @State private var shouldAutoPlayNext = false
+    
+    // Static variable to track if next video should auto-play (shared across view instances)
+    private static var shouldAutoPlayNextVideo = false
     
     class PlayerObserver: NSObject {
         var onStatusChange: (() -> Void)?
@@ -687,12 +746,34 @@ struct VideoPlayerExpandedView: View {
             }
             
             do {
-                try AVAudioSession.sharedInstance().setActive(true, options: [])
+                try AVAudioSession.sharedInstance().setActive(true)
             } catch {
                 print("Failed to activate audio session on appear: \(error)")
             }
+            
+            // Add interruption notification observers
+            NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: nil,
+                queue: .main
+            ) { [self] notification in
+                handleAudioSessionInterruption(notification: notification)
+            }
+            
+            // Add route change notification observer for Bluetooth connection changes
+            NotificationCenter.default.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [self] notification in
+                handleAudioSessionRouteChange(notification: notification)
+            }
         }
         .onDisappear {
+            // Remove notification observers
+            NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+            NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
+            
             stopPlayerImmediately()
             print("VideoPlayerExpandedView disappeared - stopped playback")
         }
@@ -701,82 +782,47 @@ struct VideoPlayerExpandedView: View {
                 wasPlayingBeforeBackground = (player.rate > 0)
                 userPausedFromLockScreen = false
                 
-                let taskID = UIApplication.shared.beginBackgroundTask {
-                    if self.backgroundTaskID != .invalid {
-                        UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
-                        self.backgroundTaskID = .invalid
-                    }
-                }
-                backgroundTaskID = taskID
+                // Stop thumbnail updates when going to background to save resources
+                stopThumbnailUpdateTimer()
                 
-                do {
-                    let audioSession = AVAudioSession.sharedInstance()
-                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
-                    try audioSession.setActive(true, options: [])
-                } catch {
-                    print("Failed to keep audio session active: \(error)")
-                }
-                
+                // Generate one final thumbnail for lock screen
                 generateThumbnailFromCurrentTime()
                 updateNowPlayingInfo()
                 
-                if wasPlayingBeforeBackground {
-                    player.rate = 1.0
-                    player.play()
-                    
-                    DispatchQueue.main.async {
-                        if self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
-                            if let p = self.player, p.rate == 0 {
-                                p.play()
-                                p.rate = 1.0
-                            }
-                        }
-                    }
-                }
+                // No need for background task - audio playback is handled by background mode
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            do {
-                let audioSession = AVAudioSession.sharedInstance()
-                try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
-                try audioSession.setActive(true, options: [])
-            } catch {
-                print("Failed to keep audio session active in background: \(error)")
-            }
-            
+            // Just update the now playing info when entering background
             updateNowPlayingInfo()
             
-            if let player = player, wasPlayingBeforeBackground, !userPausedFromLockScreen {
-                player.play()
-                player.rate = 1.0
-                
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-                    if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
-                        if p.rate == 0 {
-                            p.play()
-                            p.rate = 1.0
-                        }
-                    }
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
-                        if p.rate == 0 {
-                            p.play()
-                            p.rate = 1.0
-                        }
-                    }
-                }
-            }
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                if self.backgroundTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
-                    self.backgroundTaskID = .invalid
-                }
-            }
+            // Stop thumbnail timer to prevent background updates
+            stopThumbnailUpdateTimer()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             updateNowPlayingInfo()
+            
+            // Restart thumbnail updates when coming to foreground
+            if isPlaying {
+                startThumbnailUpdateTimer()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            // When app becomes active again (e.g., returning from Twitter)
+            // Reactivate audio session if we were playing
+            if wasPlayingBeforeBackground && !userPausedFromLockScreen && !isInterrupted {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true)
+                        if let player = self.player, player.rate == 0 {
+                            player.play()
+                            self.isPlaying = true
+                        }
+                    } catch {
+                        print("Failed to reactivate audio session when app became active: \(error)")
+                    }
+                }
+            }
         }
     }
     
@@ -811,6 +857,8 @@ struct VideoPlayerExpandedView: View {
         self.thumbnailUpdateTimer?.invalidate()
         self.thumbnailUpdateTimer = nil
         
+        // No background tasks to end - we don't use them anymore
+        
         let commandCenter = MPRemoteCommandCenter.shared()
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.pauseCommand.removeTarget(nil)
@@ -822,12 +870,94 @@ struct VideoPlayerExpandedView: View {
         
         self.wasPlayingBeforeBackground = false
         self.userPausedFromLockScreen = false
+        self.isInterrupted = false
+    }
+    
+    private func handleAudioSessionInterruption(notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+            return
+        }
+        
+        switch type {
+        case .began:
+            // Interruption began (microphone, phone call, etc.)
+            print("Audio session interruption began")
+            isInterrupted = true
+            
+            // Pause the player
+            if let player = player, player.rate > 0 {
+                wasPlayingBeforeBackground = true
+                player.pause()
+                isPlaying = false
+                updateNowPlayingInfo()
+            }
+            
+        case .ended:
+            // Interruption ended
+            print("Audio session interruption ended")
+            isInterrupted = false
+            
+            // Check if we should resume
+            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                
+                // Only resume if the interruption option allows it (not for microphone/phone calls)
+                if options.contains(.shouldResume) && wasPlayingBeforeBackground && !userPausedFromLockScreen {
+                    // Reactivate audio session before resuming
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true)
+                        player?.play()
+                        isPlaying = true
+                        updateNowPlayingInfo()
+                    } catch {
+                        print("Failed to reactivate audio session after interruption: \(error)")
+                    }
+                }
+            }
+            
+        @unknown default:
+            break
+        }
+    }
+    
+    private func handleAudioSessionRouteChange(notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
+            return
+        }
+        
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable:
+            // Bluetooth device connected or disconnected
+            print("Audio route changed: \(reason == .newDeviceAvailable ? "New device available" : "Old device unavailable")")
+            
+            // Ensure audio session is active after route change
+            do {
+                try AVAudioSession.sharedInstance().setActive(true)
+                
+                // If we were playing before and not paused by user, resume playback
+                if wasPlayingBeforeBackground && !userPausedFromLockScreen && !isInterrupted {
+                    player?.play()
+                    isPlaying = true
+                    updateNowPlayingInfo()
+                }
+            } catch {
+                print("Failed to reactivate audio session after route change: \(error)")
+            }
+            
+        default:
+            break
+        }
     }
     
     private func setupAudioSession() {
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+            // Use .duckOthers to lower other app audio instead of stopping it
+            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.duckOthers, .allowAirPlay, .allowBluetooth])
             try audioSession.setActive(true)
             print("Audio session configured successfully for background playback")
         } catch let error as NSError {
@@ -843,53 +973,23 @@ struct VideoPlayerExpandedView: View {
                 self.isPlaying = player.rate > 0
                 self.updateNowPlayingInfo()
                 
-                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                // Only auto-resume if we should be playing and not interrupted
+                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen && !self.isInterrupted {
+                    // Simply resume playback
                     player.play()
-                    player.rate = 1.0
-                    
-                    do {
-                        try AVAudioSession.sharedInstance().setActive(true, options: [])
-                    } catch {
-                        print("Failed to reactivate audio session: \(error)")
-                    }
                 }
             }
         }
         
-        startKeepAliveTimer()
+        // Removed keep-alive timer - not needed with proper background audio setup
     }
     
     private func startKeepAliveTimer() {
-        keepAliveTimer?.invalidate()
-        
-        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
-            guard let player = self.player else {
-                return
-            }
-            
-            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen else {
-                return
-            }
-            
-            if player.rate == 0 {
-                player.play()
-                player.rate = 1.0
-                
-                do {
-                    try AVAudioSession.sharedInstance().setActive(true, options: [])
-                } catch {
-                }
-            } else if player.rate < 1.0 {
-                player.rate = 1.0
-            }
-        }
-        
-        RunLoop.main.add(keepAliveTimer!, forMode: .common)
+        // Keep-alive timer removed - not needed with proper background audio setup
     }
     
     private func stopKeepAliveTimer() {
-        keepAliveTimer?.invalidate()
-        keepAliveTimer = nil
+        // Keep-alive timer removed - not needed with proper background audio setup
     }
     
     private func setupRemoteCommandCenter() {
@@ -925,11 +1025,14 @@ struct VideoPlayerExpandedView: View {
         }
         
         commandCenter.pauseCommand.addTarget { _ in
-            self.userPausedFromLockScreen = true
-            self.wasPlayingBeforeBackground = false
-            self.player?.pause()
-            self.isPlaying = false
-            self.updateNowPlayingInfo()
+            DispatchQueue.main.async {
+                // User manually paused from lock screen/Bluetooth
+                self.userPausedFromLockScreen = true
+                self.wasPlayingBeforeBackground = false
+                self.player?.pause()
+                self.isPlaying = false
+                self.updateNowPlayingInfo()
+            }
             return .success
         }
         
@@ -1032,7 +1135,7 @@ struct VideoPlayerExpandedView: View {
         thumbnailUpdateTimer?.invalidate()
         generateThumbnailFromCurrentTime()
         
-        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
+        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
             self.generateThumbnailFromCurrentTime()
         }
         
@@ -1078,8 +1181,23 @@ struct VideoPlayerExpandedView: View {
                             object: playerItem,
                             queue: .main
                         ) { _ in
-                            print("Video ended, playing next video")
-                            self.onVideoEnd()
+                            print("Video ended, dismissing and selecting next video")
+                            // Get current video before dismissing
+                            let currentVideo = self.video
+                            
+                            // Pause the player and clean up
+                            self.player?.pause()
+                            self.stopPlayerImmediately()
+                            
+                            // Dismiss current player, then select and start next video
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                self.onDismiss()
+                                // After dismissal, select and start next video
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                    // Set next video which will trigger the player to appear and start
+                                    self.onVideoEnd(currentVideo)
+                                }
+                            }
                         }
                         
                         let playerObserver = PlayerObserver()
@@ -1100,9 +1218,22 @@ struct VideoPlayerExpandedView: View {
                             self.duration = durationSeconds
                         }
                         
-                        self.player?.play()
-                        self.isPlaying = true
-                        self.wasPlayingBeforeBackground = true
+                        // Auto-play if we should (either first video or next video after previous ended)
+                        // Always play on first load, or if shouldAutoPlayNextVideo is set (from previous video ending)
+                        let shouldAutoPlay = VideoPlayerExpandedView.shouldAutoPlayNextVideo || !self.wasPlayingBeforeBackground
+                        if shouldAutoPlay {
+                            // Ensure audio session is active before starting playback
+                            do {
+                                try AVAudioSession.sharedInstance().setActive(true)
+                            } catch {
+                                print("Failed to activate audio session before auto-play: \(error)")
+                            }
+                            self.player?.play()
+                            self.isPlaying = true
+                            self.wasPlayingBeforeBackground = true
+                            // Reset static flag after using it
+                            VideoPlayerExpandedView.shouldAutoPlayNextVideo = false
+                        }
                     }
                 } else {
                     print("Failed to load video URL for: \(assetIdentifier)")
@@ -1137,8 +1268,23 @@ struct VideoPlayerExpandedView: View {
                 object: playerItem,
                 queue: .main
             ) { _ in
-                print("Video ended, playing next video")
-                self.onVideoEnd()
+                print("Video ended, dismissing and selecting next video")
+                // Get current video before dismissing
+                let currentVideo = self.video
+                
+                // Pause the player and clean up
+                self.player?.pause()
+                self.stopPlayerImmediately()
+                
+                // Dismiss current player, then select and start next video
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    self.onDismiss()
+                    // After dismissal, select and start next video
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        // Set next video which will trigger the player to appear and start
+                        self.onVideoEnd(currentVideo)
+                    }
+                }
             }
             
             let playerObserver = PlayerObserver()
@@ -1159,9 +1305,22 @@ struct VideoPlayerExpandedView: View {
                 self.duration = durationSeconds
             }
             
-            player?.play()
-            isPlaying = true
-            wasPlayingBeforeBackground = true
+            // Auto-play if we should (either first video or next video after previous ended)
+            // Always play on first load, or if shouldAutoPlayNextVideo is set (from previous video ending)
+            let shouldAutoPlay = VideoPlayerExpandedView.shouldAutoPlayNextVideo || !wasPlayingBeforeBackground
+            if shouldAutoPlay {
+                // Ensure audio session is active before starting playback
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                } catch {
+                    print("Failed to activate audio session before auto-play: \(error)")
+                }
+                player?.play()
+                isPlaying = true
+                wasPlayingBeforeBackground = true
+                // Reset static flag after using it
+                VideoPlayerExpandedView.shouldAutoPlayNextVideo = false
+            }
         }
     }
     
@@ -1313,7 +1472,23 @@ struct VideoPlayerExpandedView: View {
                 let skipAmount = Double(minutes * 60)
                 
                 if timeRemaining <= skipAmount || targetTimeSeconds >= durationSeconds {
-                    onVideoEnd()
+                    print("Skip would go past video end, dismissing and selecting next video")
+                    // Get current video before dismissing
+                    let currentVideo = self.video
+                    
+                    // Pause the player and clean up
+                    self.player?.pause()
+                    self.stopPlayerImmediately()
+                    
+                    // Dismiss current player, then select and start next video
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        self.onDismiss()
+                        // After dismissal, select and start next video
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                            // Set next video which will trigger the player to appear and start
+                            self.onVideoEnd(currentVideo)
+                        }
+                    }
                     return
                 }
                 
@@ -1440,7 +1615,6 @@ struct VideoPlayerDetailView: View {
     @State private var isSeeking = false
     @State private var wasPlayingBeforeBackground = false
     @State private var userPausedFromLockScreen = false
-    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @State private var keepAliveTimer: Timer?
     @State private var thumbnailUpdateTimer: Timer?
     @State private var currentThumbnail: UIImage?
@@ -1730,101 +1904,48 @@ struct VideoPlayerDetailView: View {
                     wasPlayingBeforeBackground = (player.rate > 0)
                     userPausedFromLockScreen = false
                     
-                    // Start background task to keep app active during transition
-                    let taskID = UIApplication.shared.beginBackgroundTask {
-                        // End background task if it expires
-                        if self.backgroundTaskID != .invalid {
-                            UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
-                            self.backgroundTaskID = .invalid
-                        }
-                    }
-                    backgroundTaskID = taskID
+                    // Stop thumbnail updates when going to background to save resources
+                    stopThumbnailUpdateTimer()
                     
-                    // CRITICAL: Ensure audio session stays active BEFORE going to background
-                    do {
-                        let audioSession = AVAudioSession.sharedInstance()
-                        // Ensure category is set correctly
-                        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
-                        // Keep session active - use empty options to ensure session stays active
-                        try audioSession.setActive(true, options: [])
-                    } catch {
-                        print("Failed to keep audio session active: \(error)")
-                    }
-                    
-                    // Generate thumbnail from current video frame when locking
+                    // Generate one final thumbnail for lock screen
                     generateThumbnailFromCurrentTime()
-                    
-                    // Update now playing info BEFORE going to background
                     updateNowPlayingInfo()
                     
-                    // CRITICAL: Force player to keep playing - be VERY aggressive
-                    if wasPlayingBeforeBackground {
-                        // Immediately set rate to 1.0 BEFORE checking if it's 0
-                        // This prevents any pause from happening
-                        player.rate = 1.0
-                        player.play()
-                        
-                        // Use a tight loop to ensure it stays playing during transition
-                        DispatchQueue.main.async {
-                            if self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
-                                if let p = self.player, p.rate == 0 {
-                                    p.play()
-                                    p.rate = 1.0
-                                }
-                            }
-                        }
-                    }
+                    // No need for background task - audio playback is handled by background mode
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-                // Ensure audio session is active in background
-                do {
-                    let audioSession = AVAudioSession.sharedInstance()
-                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
-                    try audioSession.setActive(true, options: [])
-                } catch {
-                    print("Failed to keep audio session active in background: \(error)")
-                }
-                
-                // Update now playing info
+                // Just update the now playing info when entering background
                 updateNowPlayingInfo()
                 
-                // CRITICAL: Force player to continue - be VERY aggressive
-                if let player = player, wasPlayingBeforeBackground, !userPausedFromLockScreen {
-                    // Immediately force play - don't check rate first
-                    player.play()
-                    player.rate = 1.0
-                    
-                    // Multiple attempts to ensure it stays playing
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-                        if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
-                            if p.rate == 0 {
-                                p.play()
-                                p.rate = 1.0
-                            }
-                        }
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        if let p = self.player, self.wasPlayingBeforeBackground, !self.userPausedFromLockScreen {
-                            if p.rate == 0 {
-                                p.play()
-                                p.rate = 1.0
-                            }
-                        }
-                    }
-                }
-                
-                // End background task after a short delay
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    if self.backgroundTaskID != .invalid {
-                        UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
-                        self.backgroundTaskID = .invalid
-                    }
-                }
+                // Stop thumbnail timer to prevent background updates
+                stopThumbnailUpdateTimer()
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 // Update when app comes to foreground
                 updateNowPlayingInfo()
+                
+                // Restart thumbnail updates when coming to foreground
+                if isPlaying {
+                    startThumbnailUpdateTimer()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                // When app becomes active again (e.g., returning from Twitter)
+                // Reactivate audio session if we were playing
+                if wasPlayingBeforeBackground && !userPausedFromLockScreen {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        do {
+                            try AVAudioSession.sharedInstance().setActive(true)
+                            if let player = self.player, player.rate == 0 {
+                                player.play()
+                                self.isPlaying = true
+                            }
+                        } catch {
+                            print("Failed to reactivate audio session when app became active: \(error)")
+                        }
+                    }
+                }
             }
         }
     
@@ -1865,6 +1986,8 @@ struct VideoPlayerDetailView: View {
         self.thumbnailUpdateTimer?.invalidate()
         self.thumbnailUpdateTimer = nil
         
+        // No background tasks to end - we don't use them anymore
+        
         // Clean up remote command center IMMEDIATELY
         let commandCenter = MPRemoteCommandCenter.shared()
         commandCenter.playCommand.removeTarget(nil)
@@ -1886,11 +2009,10 @@ struct VideoPlayerDetailView: View {
         do {
             let audioSession = AVAudioSession.sharedInstance()
             
-            // Use .playback category which allows background audio/video playback
-            // This is critical - .playback category allows background playback
-            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+            // Use .duckOthers to lower other app audio instead of stopping it
+            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.duckOthers, .allowAirPlay, .allowBluetooth])
             
-            // Activate the session - this is critical for background playback
+            // Activate the session
             try audioSession.setActive(true)
             
             print("Audio session configured successfully for background playback")
@@ -1930,7 +2052,7 @@ struct VideoPlayerDetailView: View {
         }
         
         // Start aggressive keep-alive timer to prevent any pauses
-        startKeepAliveTimer()
+        // Removed keep-alive timer - not needed with proper background audio setup
     }
     
     private func startKeepAliveTimer() {
@@ -2139,7 +2261,7 @@ struct VideoPlayerDetailView: View {
         generateThumbnailFromCurrentTime()
         
         // Create a timer that updates the thumbnail every 30 seconds
-        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
+        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
             self.generateThumbnailFromCurrentTime()
         }
         
@@ -2193,14 +2315,18 @@ struct VideoPlayerDetailView: View {
                             self.updateNowPlayingInfo()
                         }
                         
-                        // Observe when video ends to play next video
+                        // Observe when video ends to dismiss player
                         NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemDidPlayToEndTime,
                             object: playerItem,
                             queue: .main
                         ) { _ in
-                            print("Video ended, playing next video")
-                            self.onVideoEnd()
+                            print("Video ended, dismissing player")
+                            self.player?.pause()
+                            self.stopPlayerImmediately()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                self.dismiss()
+                            }
                         }
                         
                         // Update now playing info when item status changes
@@ -2274,14 +2400,18 @@ struct VideoPlayerDetailView: View {
                 self.updateNowPlayingInfo()
             }
             
-            // Observe when video ends to play next video
+            // Observe when video ends to dismiss player
             NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: playerItem,
                 queue: .main
             ) { _ in
-                print("Video ended, playing next video")
-                self.onVideoEnd()
+                print("Video ended, dismissing player")
+                self.player?.pause()
+                self.stopPlayerImmediately()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    self.dismiss()
+                }
             }
             
             // Update now playing info when item status changes

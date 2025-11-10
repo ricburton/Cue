@@ -28,7 +28,25 @@ struct VideoPlayerThumbnailView: UIViewRepresentable {
 final class PreviewContainerView: UIView {
     let playerLayer = AVPlayerLayer()
     private let loadingView = UIView()
+    private let loadingGradientLayer = CAGradientLayer()
     private let fadeView = UIView()
+    var assetIdentifier: String? {
+        didSet {
+            updateLoadingGradient()
+        }
+    }
+    
+    // Gentle sunrise color palette
+    private static let sunriseColors: [UIColor] = [
+        UIColor(red: 1.0, green: 0.95, blue: 0.85, alpha: 1.0), // Soft cream
+        UIColor(red: 1.0, green: 0.92, blue: 0.80, alpha: 1.0), // Warm peach
+        UIColor(red: 1.0, green: 0.88, blue: 0.75, alpha: 1.0), // Light coral
+        UIColor(red: 0.98, green: 0.85, blue: 0.70, alpha: 1.0), // Peach
+        UIColor(red: 0.95, green: 0.82, blue: 0.65, alpha: 1.0), // Apricot
+        UIColor(red: 0.92, green: 0.80, blue: 0.60, alpha: 1.0), // Warm orange
+        UIColor(red: 0.90, green: 0.78, blue: 0.55, alpha: 1.0), // Soft amber
+        UIColor(red: 0.88, green: 0.75, blue: 0.50, alpha: 1.0), // Golden
+    ]
     
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -48,19 +66,51 @@ final class PreviewContainerView: UIView {
         playerLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(playerLayer)
         
-        loadingView.backgroundColor = UIColor(white: 0.3, alpha: 0.6)
+        // Setup loading view with gradient
         loadingView.alpha = 1.0
+        loadingGradientLayer.cornerRadius = 10
+        loadingGradientLayer.cornerCurve = .continuous
+        loadingView.layer.addSublayer(loadingGradientLayer)
         addSubview(loadingView)
         
         fadeView.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         fadeView.alpha = 1.0
         addSubview(fadeView)
+        
+        updateLoadingGradient()
+    }
+    
+    private func updateLoadingGradient() {
+        guard let assetIdentifier = assetIdentifier else {
+            // Default gradient if no identifier
+            loadingGradientLayer.colors = [
+                Self.sunriseColors[0].cgColor,
+                Self.sunriseColors[1].cgColor
+            ]
+            return
+        }
+        
+        // Use assetIdentifier to generate a consistent but unique gradient for each video
+        let hash = abs(assetIdentifier.hashValue)
+        let colorIndex1 = hash % Self.sunriseColors.count
+        let colorIndex2 = (hash + 1) % Self.sunriseColors.count
+        let colorIndex3 = (hash + 2) % Self.sunriseColors.count
+        
+        loadingGradientLayer.colors = [
+            Self.sunriseColors[colorIndex1].cgColor,
+            Self.sunriseColors[colorIndex2].cgColor,
+            Self.sunriseColors[colorIndex3].cgColor
+        ]
+        
+        loadingGradientLayer.startPoint = CGPoint(x: 0, y: 0)
+        loadingGradientLayer.endPoint = CGPoint(x: 1, y: 1)
     }
     
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds
         loadingView.frame = bounds
+        loadingGradientLayer.frame = bounds
         fadeView.frame = bounds
     }
     
@@ -124,6 +174,7 @@ final class Coordinator: NSObject {
     private func beginLoading(assetIdentifier: String) {
         currentAssetIdentifier = assetIdentifier
         cancelPendingWork()
+        container?.assetIdentifier = assetIdentifier // Set identifier for gradient
         container?.resetOverlays()
         container?.setLoading(visible: true, animated: false)
         container?.setFade(alpha: 1.0, duration: 0)

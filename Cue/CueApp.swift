@@ -24,7 +24,9 @@ struct CueApp: App {
     private func configureAudioSession() {
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+            // Use .playback without mixWithOthers to take audio focus
+            // Add .duckOthers to lower other audio instead of stopping it completely
+            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.duckOthers, .allowAirPlay, .allowBluetooth])
             try audioSession.setActive(true)
         } catch {
             print("Failed to configure audio session: \(error)")
