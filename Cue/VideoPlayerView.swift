@@ -365,6 +365,7 @@ struct VideoPlayerDetailView: View {
     @State private var keepAliveTimer: Timer?
     @State private var thumbnailUpdateTimer: Timer?
     @State private var currentThumbnail: UIImage?
+    @State private var isInterrupted = false
     
     class PlayerObserver: NSObject {
         var onStatusChange: (() -> Void)?
@@ -525,13 +526,16 @@ struct VideoPlayerDetailView: View {
             .onAppear {
                 setupAudioSession()
                 setupPlayer()
-                
+
                 // Ensure audio session stays active
                 do {
                     try AVAudioSession.sharedInstance().setActive(true, options: [])
                 } catch {
                     print("Failed to activate audio session on appear: \(error)")
                 }
+
+                // Set up audio interruption handling
+                setupAudioInterruptionHandling()
             }
             .onDisappear {
                 // Stop player immediately when view disappears (backup in case Done wasn't called)
@@ -699,40 +703,109 @@ struct VideoPlayerDetailView: View {
         // Configure audio session for background video playback
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            
+
             // Use .playback category which allows background audio/video playback
             // This is critical - .playback category allows background playback
             try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
-            
+
             // Activate the session - this is critical for background playback
             try audioSession.setActive(true)
-            
+
             print("Audio session configured successfully for background playback")
         } catch let error as NSError {
             print("Failed to setup audio session: \(error.localizedDescription)")
             print("Error domain: \(error.domain), code: \(error.code)")
         }
     }
+
+    private func setupAudioInterruptionHandling() {
+        // Listen for audio interruptions (phone calls, other apps, Siri, etc.)
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [self] notification in
+            guard let userInfo = notification.userInfo,
+                  let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+                return
+            }
+
+            switch type {
+            case .began:
+                // Audio interruption began (phone call, Siri, other app started playing audio)
+                print("Audio interruption began - pausing playback")
+                self.isInterrupted = true
+
+                // The system will automatically pause the player, but we track the state
+                if let player = self.player, player.rate > 0 {
+                    self.wasPlayingBeforeBackground = true
+                }
+
+            case .ended:
+                // Audio interruption ended
+                print("Audio interruption ended")
+
+                // Check if we should resume playback
+                guard let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else {
+                    self.isInterrupted = false
+                    return
+                }
+
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+
+                if options.contains(.shouldResume) {
+                    // The system recommends resuming playback
+                    print("Should resume playback after interruption")
+
+                    // Reactivate audio session
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true)
+                    } catch {
+                        print("Failed to reactivate audio session: \(error)")
+                    }
+
+                    // Resume playback if it was playing before and user hasn't manually paused
+                    if self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            self.player?.play()
+                            self.isPlaying = true
+                            self.updateNowPlayingInfo()
+                            print("Resumed playback after interruption")
+                        }
+                    }
+                } else {
+                    print("Not resuming playback - system recommendation")
+                }
+
+                self.isInterrupted = false
+
+            @unknown default:
+                break
+            }
+        }
+    }
     
     private func observePlayerRate() {
         guard let player = player else { return }
-        
+
         // Observe player rate to update playing state
         rateObserver = player.observe(\.rate, options: [.new, .initial]) { player, _ in
             // Update playing state
             DispatchQueue.main.async {
                 self.isPlaying = player.rate > 0
                 self.updateNowPlayingInfo()
-                
+
                 // CRITICAL: If player stops and we were playing before, auto-resume IMMEDIATELY
                 // This must work even during the transition to background
-                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                // BUT respect audio interruptions - don't resume during phone calls, Siri, etc.
+                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen && !self.isInterrupted {
                     // Resume IMMEDIATELY - no delay, no state check
                     player.play()
-                    
+
                     // Force rate to 1.0 to ensure it stays playing
                     player.rate = 1.0
-                    
+
                     // Also ensure audio session is active
                     do {
                         try AVAudioSession.sharedInstance().setActive(true, options: [])
@@ -742,7 +815,7 @@ struct VideoPlayerDetailView: View {
                 }
             }
         }
-        
+
         // Start aggressive keep-alive timer to prevent any pauses
         startKeepAliveTimer()
     }
@@ -750,24 +823,24 @@ struct VideoPlayerDetailView: View {
     private func startKeepAliveTimer() {
         // Stop any existing timer
         keepAliveTimer?.invalidate()
-        
+
         // Create a timer that runs every 0.05 seconds to ensure player keeps playing
-        // This aggressive timer prevents ANY pause from happening
+        // This aggressive timer prevents ANY pause from happening (except during interruptions)
         keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
             guard let player = self.player else {
                 return
             }
-            
-            // Only intervene if we were playing before background AND user didn't pause
-            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen else {
+
+            // Only intervene if we were playing before background AND user didn't pause AND not interrupted
+            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen && !self.isInterrupted else {
                 return
             }
-            
+
             // If player rate dropped to 0, immediately resume
             if player.rate == 0 {
                 player.play()
                 player.rate = 1.0
-                
+
                 // Ensure audio session is active
                 do {
                     try AVAudioSession.sharedInstance().setActive(true, options: [])
@@ -779,7 +852,7 @@ struct VideoPlayerDetailView: View {
                 player.rate = 1.0
             }
         }
-        
+
         // Add timer to main run loop to ensure it runs even during transitions
         RunLoop.main.add(keepAliveTimer!, forMode: .common)
     }
