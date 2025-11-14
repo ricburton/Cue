@@ -365,7 +365,8 @@ struct VideoPlayerDetailView: View {
     @State private var keepAliveTimer: Timer?
     @State private var thumbnailUpdateTimer: Timer?
     @State private var currentThumbnail: UIImage?
-    
+    @State private var isInterrupted = false // Track if audio session is currently interrupted
+
     class PlayerObserver: NSObject {
         var onStatusChange: (() -> Void)?
         
@@ -659,6 +660,9 @@ struct VideoPlayerDetailView: View {
             // Audio session was interrupted (phone call, Siri, other app's audio)
             print("Audio interruption began - tracking playback state")
 
+            // Mark that we're currently interrupted - this prevents rate observer/keep-alive timer from fighting
+            isInterrupted = true
+
             // The player will automatically pause, but we need to track that we were playing
             if let player = player, player.rate > 0 {
                 wasPlayingBeforeBackground = true
@@ -686,31 +690,33 @@ struct VideoPlayerDetailView: View {
             }
 
             // Check if we should resume playback
+            // IMPORTANT: Only auto-resume if iOS explicitly says it's safe via shouldResume flag
+            // This prevents fighting with other apps (like SoundCloud) for the audio session
             if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
                 let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
 
-                // Resume playback if the system says we should AND we were playing before AND user didn't pause
+                // Resume playback ONLY if the system says we should AND we were playing before AND user didn't pause
                 if options.contains(.shouldResume) && wasPlayingBeforeBackground && !userPausedFromLockScreen {
+                    // Clear interrupted flag - it's safe to resume
+                    isInterrupted = false
+
                     // Give the audio session a moment to fully activate
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         self.player?.play()
                         self.isPlaying = true
                         self.updateNowPlayingInfo()
-                        print("✓ Resumed playback after interruption")
+                        print("✓ Resumed playback after interruption (system approved)")
                     }
                 } else {
-                    print("Not resuming: shouldResume=\(options.contains(.shouldResume)), wasPlaying=\(wasPlayingBeforeBackground), userPaused=\(userPausedFromLockScreen)")
+                    // Keep interrupted flag set - user needs to manually resume
+                    print("Not auto-resuming: shouldResume=\(options.contains(.shouldResume)), wasPlaying=\(wasPlayingBeforeBackground), userPaused=\(userPausedFromLockScreen)")
+                    print("Audio session restored - waiting for manual resume (interrupted flag still set)")
                 }
             } else {
-                // No options provided - try to resume anyway if we were playing
-                if wasPlayingBeforeBackground && !userPausedFromLockScreen {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        self.player?.play()
-                        self.isPlaying = true
-                        self.updateNowPlayingInfo()
-                        print("✓ Resumed playback after interruption (no options)")
-                    }
-                }
+                // No options provided - DON'T auto-resume to avoid conflicts with other apps
+                // Keep interrupted flag set - user needs to manually resume
+                print("No interruption options - audio session restored but not auto-resuming")
+                print("Waiting for manual resume (interrupted flag still set)")
             }
 
         @unknown default:
@@ -803,7 +809,8 @@ struct VideoPlayerDetailView: View {
                 
                 // CRITICAL: If player stops and we were playing before, auto-resume IMMEDIATELY
                 // This must work even during the transition to background
-                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen {
+                // BUT: Don't auto-resume if we're currently interrupted by another app
+                if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen && !self.isInterrupted {
                     // IMPROVED: Fully reconfigure audio session before resuming
                     do {
                         let audioSession = AVAudioSession.sharedInstance()
@@ -821,6 +828,8 @@ struct VideoPlayerDetailView: View {
 
                     // Force rate to 1.0 to ensure it stays playing
                     player.rate = 1.0
+                } else if player.rate == 0 && self.isInterrupted {
+                    print("Rate dropped to 0 but interrupted by another app - not auto-resuming")
                 }
             }
         }
@@ -840,11 +849,11 @@ struct VideoPlayerDetailView: View {
                 return
             }
             
-            // Only intervene if we were playing before background AND user didn't pause
-            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen else {
+            // Only intervene if we were playing before background AND user didn't pause AND not interrupted
+            guard self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen && !self.isInterrupted else {
                 return
             }
-            
+
             // If player rate dropped to 0, immediately resume
             if player.rate == 0 {
                 // Fully reconfigure audio session before resuming
@@ -904,6 +913,7 @@ struct VideoPlayerDetailView: View {
         commandCenter.playCommand.addTarget { _ in
             self.userPausedFromLockScreen = false
             self.wasPlayingBeforeBackground = true
+            self.isInterrupted = false // User is manually resuming - clear interrupted flag
             self.player?.play()
             self.isPlaying = true
             self.updateNowPlayingInfo()
@@ -1236,12 +1246,14 @@ struct VideoPlayerDetailView: View {
     
     private func togglePlayPause() {
         guard let player = player else { return }
-        
+
         if isPlaying {
             player.pause()
             isPlaying = false
             wasPlayingBeforeBackground = false
         } else {
+            // User is manually resuming - clear interrupted flag
+            isInterrupted = false
             player.play()
             isPlaying = true
             wasPlayingBeforeBackground = true
