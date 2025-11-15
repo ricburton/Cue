@@ -65,7 +65,7 @@ struct SoundCloudTabView: View {
                                         )
                                     )
                             )
-                            .shadow(color: Color(hex: "ff5500").opacity(0.5), radius: 12, x: 0, y: 6)
+                            .shadow(color: Color(hex: "ff5500").opacity(0.5), radius: 12, x: 0, y: 4)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

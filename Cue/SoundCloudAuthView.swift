@@ -2,161 +2,122 @@
 //  SoundCloudAuthView.swift
 //  Cue
 //
-//  SoundCloud OAuth WebView
+//  SoundCloud OAuth using Safari
 //
 
 import SwiftUI
-import WebKit
+import AuthenticationServices
 
 struct SoundCloudAuthView: View {
     @Environment(\.dismiss) var dismiss
     @StateObject private var service = SoundCloudService.shared
-    @State private var isLoading = true
-    
+    @State private var authCoordinator = AuthenticationCoordinator()
+
     var body: some View {
-        NavigationStack {
-            ZStack {
-                if let url = service.getAuthorizationURL() {
-                    SoundCloudWebView(
-                        url: url,
-                        isLoading: $isLoading,
-                        onCallback: { callbackURL in
-                            Task {
-                                let success = await service.handleCallback(url: callbackURL)
-                                await MainActor.run {
-                                    if success {
-                                        dismiss()
-                                    }
-                                }
-                            }
-                        }
-                    )
+        VStack(spacing: 24) {
+            Image(systemName: "safari")
+                .font(.system(size: 60))
+                .foregroundColor(.blue)
+
+            Text("Opening Safari...")
+                .font(.title2)
+                .fontWeight(.semibold)
+
+            Text("You'll be redirected to Safari to complete authentication")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal)
+
+            ProgressView()
+                .scaleEffect(1.2)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            startAuthentication()
+        }
+    }
+
+    private func startAuthentication() {
+        guard let authURL = service.getAuthorizationURL() else {
+            print("❌ OAuth: Failed to get authorization URL")
+            dismiss()
+            return
+        }
+
+        print("🌐 OAuth: Starting authentication with Safari")
+
+        authCoordinator.authenticate(url: authURL) { success in
+            Task {
+                if success {
+                    print("✅ OAuth: Authentication successful")
+                } else {
+                    print("❌ OAuth: Authentication failed")
                 }
-                
-                if isLoading {
-                    ProgressView()
-                        .scaleEffect(1.5)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black.opacity(0.3))
-                }
-            }
-            .navigationTitle("Connect SoundCloud")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
+                await MainActor.run {
+                    dismiss()
                 }
             }
         }
     }
 }
 
-struct SoundCloudWebView: UIViewRepresentable {
-    let url: URL
-    @Binding var isLoading: Bool
-    let onCallback: (URL) -> Void
-    
-    func makeCoordinator() -> Coordinator {
-        Coordinator(isLoading: $isLoading, onCallback: onCallback)
-    }
-    
-    func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
+// MARK: - Authentication Coordinator
 
-        // Enable JavaScript (required for OAuth)
-        configuration.preferences.javaScriptEnabled = true
+class AuthenticationCoordinator: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private var authSession: ASWebAuthenticationSession?
+    private var completion: ((Bool) -> Void)?
 
-        // Allow popups for third-party OAuth (Google, Facebook, etc.)
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+    func authenticate(url: URL, completion: @escaping (Bool) -> Void) {
+        self.completion = completion
 
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
+        authSession = ASWebAuthenticationSession(
+            url: url,
+            callbackURLScheme: "cue"
+        ) { [weak self] callbackURL, error in
+            guard let self = self else { return }
 
-        // Set background to avoid white screen
-        webView.isOpaque = false
-        webView.backgroundColor = .systemBackground
-
-        print("🌐 OAuth: Loading initial URL - \(url.absoluteString)")
-        webView.load(URLRequest(url: url))
-        return webView
-    }
-    
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-    
-    class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        @Binding var isLoading: Bool
-        let onCallback: (URL) -> Void
-        var popupWebView: WKWebView?
-
-        init(isLoading: Binding<Bool>, onCallback: @escaping (URL) -> Void) {
-            self._isLoading = isLoading
-            self.onCallback = onCallback
-        }
-
-        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            print("🌐 OAuth: Started loading - \(webView.url?.absoluteString ?? "unknown")")
-            isLoading = true
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            print("✅ OAuth: Finished loading - \(webView.url?.absoluteString ?? "unknown")")
-            isLoading = false
-        }
-
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            print("❌ OAuth: Navigation failed - \(error.localizedDescription)")
-            isLoading = false
-        }
-
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            print("❌ OAuth: Provisional navigation failed - \(error.localizedDescription)")
-            isLoading = false
-        }
-
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
+            if let error = error {
+                print("❌ OAuth: Authentication failed - \(error.localizedDescription)")
+                Task { @MainActor in
+                    self.completion?(false)
+                }
                 return
             }
 
-            print("🔍 OAuth: Navigating to - \(url.absoluteString)")
-
-            // Check for callback URL
-            if url.scheme == "cue", url.host == "soundcloud" {
-                print("✅ OAuth: Callback detected - \(url.absoluteString)")
-                onCallback(url)
-                decisionHandler(.cancel)
+            guard let callbackURL = callbackURL else {
+                print("❌ OAuth: No callback URL received")
+                Task { @MainActor in
+                    self.completion?(false)
+                }
                 return
             }
 
-            decisionHandler(.allow)
-        }
+            print("✅ OAuth: Callback received - \(callbackURL.absoluteString)")
 
-        // MARK: - WKUIDelegate (for popup windows)
-
-        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            print("🪟 OAuth: Popup requested for - \(navigationAction.request.url?.absoluteString ?? "unknown")")
-
-            // Handle popup windows (Google/Facebook OAuth)
-            if navigationAction.targetFrame == nil {
-                print("🔄 OAuth: Loading popup URL in main webView")
-                // Load the URL in the main webView instead of creating a popup
-                webView.load(navigationAction.request)
+            Task {
+                let success = await SoundCloudService.shared.handleCallback(url: callbackURL)
+                await MainActor.run {
+                    self.completion?(success)
+                }
             }
-            return nil
         }
 
-        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-            print("⚠️ OAuth: Alert - \(message)")
-            completionHandler()
-        }
+        authSession?.presentationContextProvider = self
+        authSession?.prefersEphemeralWebBrowserSession = false // Allow using saved cookies/passwords
+        authSession?.start()
+    }
 
-        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-            print("❓ OAuth: Confirm - \(message)")
-            completionHandler(true)
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        // Get the first window from the connected scenes
+        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let window = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first else {
+            // Fallback - create a new window for the scene
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                return UIWindow(windowScene: scene)
+            }
+            fatalError("Unable to find a valid window scene")
         }
+        return window
     }
 }
