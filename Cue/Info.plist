@@ -6,5 +6,18 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.cue.soundcloud</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>cue</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
