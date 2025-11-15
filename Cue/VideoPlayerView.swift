@@ -40,6 +40,7 @@ struct VideoPlayerView: View {
     @StateObject private var viewModel = VideoPlayerViewModel()
     @State private var selectedVideo: VideoItem?
     @State private var showVideoPicker = false
+    @Environment(\.scenePhase) private var scenePhase
     
     var body: some View {
         NavigationStack {
@@ -127,6 +128,29 @@ struct VideoPlayerView: View {
                     VideoPlayerManager.shared.stopCurrentPlayer()
                 }
             }
+            .onChange(of: scenePhase) { oldPhase, newPhase in
+                // Restore playback state when app becomes active
+                if newPhase == .active && selectedVideo == nil {
+                    restorePlaybackState()
+                }
+            }
+            .onAppear {
+                // Try to restore playback state on initial launch
+                restorePlaybackState()
+            }
+        }
+    }
+
+    private func restorePlaybackState() {
+        // Check if there's a saved playback state
+        guard let savedVideoID = UserDefaults.standard.string(forKey: "lastPlayingVideoID"),
+              let video = viewModel.videos.first(where: { $0.id == savedVideoID }) else {
+            return
+        }
+
+        // Only restore if no video is currently selected
+        if selectedVideo == nil {
+            selectedVideo = video
         }
     }
 }
@@ -348,6 +372,7 @@ struct VideoPlayerDetailView: View {
     let allVideos: [VideoItem]
     let onVideoEnd: () -> Void
     @Environment(\.dismiss) var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var player: AVPlayer?
     @State private var playerItem: AVPlayerItem?
     @State private var timeObserver: Any?
@@ -365,6 +390,7 @@ struct VideoPlayerDetailView: View {
     @State private var keepAliveTimer: Timer?
     @State private var thumbnailUpdateTimer: Timer?
     @State private var currentThumbnail: UIImage?
+    @State private var shouldRestorePlayback = false
     
     class PlayerObserver: NSObject {
         var onStatusChange: (() -> Void)?
@@ -516,6 +542,11 @@ struct VideoPlayerDetailView: View {
             DragGesture(minimumDistance: 50)
                 .onEnded { value in
                     if value.translation.height > 100 {
+                        // User explicitly dismissed - clear saved state
+                        UserDefaults.standard.removeObject(forKey: "lastPlayingVideoID")
+                        UserDefaults.standard.removeObject(forKey: "lastPlaybackPosition")
+                        UserDefaults.standard.removeObject(forKey: "lastPlaybackWasPlaying")
+
                         // Stop everything IMMEDIATELY - no delay
                         stopPlayerImmediately()
                         dismiss()
@@ -525,15 +556,27 @@ struct VideoPlayerDetailView: View {
             .onAppear {
                 setupAudioSession()
                 setupPlayer()
-                
+
                 // Ensure audio session stays active
                 do {
                     try AVAudioSession.sharedInstance().setActive(true, options: [])
                 } catch {
                     print("Failed to activate audio session on appear: \(error)")
                 }
+
+                // Check if we should restore playback position for this video
+                if let savedVideoID = UserDefaults.standard.string(forKey: "lastPlayingVideoID"),
+                   savedVideoID == video.id {
+                    shouldRestorePlayback = true
+                }
             }
             .onDisappear {
+                // Save state before stopping (unless user explicitly dismissed)
+                // If user dismissed, state was already cleared in gesture handler
+                if UserDefaults.standard.string(forKey: "lastPlayingVideoID") != nil {
+                    savePlaybackState()
+                }
+
                 // Stop player immediately when view disappears (backup in case Done wasn't called)
                 stopPlayerImmediately()
                 print("VideoPlayerDetailView disappeared - stopped playback")
@@ -640,8 +683,25 @@ struct VideoPlayerDetailView: View {
                 // Update when app comes to foreground
                 updateNowPlayingInfo()
             }
+            .onChange(of: scenePhase) { oldPhase, newPhase in
+                switch newPhase {
+                case .background:
+                    // Save playback state when app goes to background
+                    savePlaybackState()
+                case .active:
+                    // Restore playback if needed when app becomes active
+                    if shouldRestorePlayback {
+                        restorePlaybackPosition()
+                        shouldRestorePlayback = false
+                    }
+                case .inactive:
+                    break
+                @unknown default:
+                    break
+                }
+            }
         }
-    
+
     private func stopPlayerImmediately() {
         print("Stopping player IMMEDIATELY - no delay")
         
@@ -1345,18 +1405,56 @@ struct VideoPlayerDetailView: View {
         }
     }
     
+    private func savePlaybackState() {
+        // Save current video ID and playback position
+        UserDefaults.standard.set(video.id, forKey: "lastPlayingVideoID")
+        UserDefaults.standard.set(currentTime, forKey: "lastPlaybackPosition")
+        UserDefaults.standard.set(isPlaying, forKey: "lastPlaybackWasPlaying")
+        print("Saved playback state: video=\(video.id), time=\(currentTime), playing=\(isPlaying)")
+    }
+
+    private func restorePlaybackPosition() {
+        guard let player = player else { return }
+
+        // Restore playback position
+        let savedPosition = UserDefaults.standard.double(forKey: "lastPlaybackPosition")
+        let wasPlaying = UserDefaults.standard.bool(forKey: "lastPlaybackWasPlaying")
+
+        if savedPosition > 0 {
+            print("Restoring playback position: \(savedPosition)")
+            let seekTime = CMTime(seconds: savedPosition, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+            player.seek(to: seekTime) { [self] completed in
+                if completed {
+                    self.currentTime = savedPosition
+                    if wasPlaying {
+                        player.play()
+                        self.isPlaying = true
+                        self.wasPlayingBeforeBackground = true
+                    }
+                    self.updateNowPlayingInfo()
+                }
+            }
+        } else if wasPlaying {
+            // If saved position is 0 but was playing, just start playing from current position
+            player.play()
+            self.isPlaying = true
+            self.wasPlayingBeforeBackground = true
+            self.updateNowPlayingInfo()
+        }
+    }
+
     private func loadVideoURL(for identifier: String) async -> URL? {
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
         guard let asset = fetchResult.firstObject else {
             print("Asset not found for identifier: \(identifier)")
             return nil
         }
-        
+
         var videoURL: URL?
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .automatic // Use automatic for faster initial load
-        
+
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             PHImageManager.default().requestAVAsset(
                 forVideo: asset,
@@ -1367,18 +1465,18 @@ struct VideoPlayerDetailView: View {
                         print("Error loading video: \(error.localizedDescription)")
                     }
                 }
-                
+
                 if let urlAsset = avAsset as? AVURLAsset {
                     videoURL = urlAsset.url
                     print("Successfully loaded video URL: \(urlAsset.url)")
                 } else {
                     print("Failed to get URL from AVAsset")
                 }
-                
+
                 continuation.resume()
             }
         }
-        
+
         return videoURL
     }
 }
