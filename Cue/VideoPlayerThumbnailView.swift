@@ -180,7 +180,35 @@ final class Coordinator: NSObject {
         container?.setFade(alpha: 1.0, duration: 0)
         isReady = false
         duration = 0
-        
+
+        // FASTEST: Check for cached static thumbnail first (synchronous!)
+        if let cachedThumbnail = ScrubberThumbnailCache.shared.loadThumbnail(for: assetIdentifier) {
+            // Display static thumbnail immediately - instant load!
+            displayStaticThumbnail(cachedThumbnail)
+            // Continue loading animated preview in background
+            loadAnimatedPreview(assetIdentifier: assetIdentifier)
+            return
+        }
+
+        // If no static thumbnail, fall back to normal flow
+        loadAnimatedPreview(assetIdentifier: assetIdentifier)
+    }
+
+    private func displayStaticThumbnail(_ thumbnail: UIImage) {
+        guard let container = container else { return }
+        // Create a simple image layer to display the thumbnail
+        let imageLayer = CALayer()
+        imageLayer.contents = thumbnail.cgImage
+        imageLayer.contentsGravity = .resizeAspectFill
+        imageLayer.frame = container.bounds
+        container.playerLayer.sublayers?.removeAll()
+        container.playerLayer.addSublayer(imageLayer)
+        container.setLoading(visible: false, animated: true)
+        container.setFade(alpha: 0.0, duration: fadeDuration)
+        isReady = true
+    }
+
+    private func loadAnimatedPreview(assetIdentifier: String) {
         // First, check for cached preview
         if let previewURL = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier) {
             // Use cached preview - much faster!
@@ -188,7 +216,7 @@ final class Coordinator: NSObject {
             preparePlayer(with: asset, isPreview: true)
             return
         }
-        
+
         // If no cached preview, generate it in background and use full video as fallback
         // Start generating preview in background (non-blocking)
         VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { [weak self] previewURL in
@@ -207,7 +235,7 @@ final class Coordinator: NSObject {
                 self.loadFullVideo(assetIdentifier: assetIdentifier)
             }
         }
-        
+
         // Also start loading full video as immediate fallback (in case preview takes too long)
         // But prioritize preview if it becomes available
         loadFullVideo(assetIdentifier: assetIdentifier)

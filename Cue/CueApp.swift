@@ -18,18 +18,33 @@ struct CueApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .onOpenURL { url in
+                    // Handle SoundCloud OAuth callback
+                    if url.scheme == "cue" && url.host == "soundcloud" {
+                        Task {
+                            await SoundCloudService.shared.handleCallback(url: url)
+                        }
+                    }
+                }
         }
     }
     
     private func configureAudioSession() {
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            // Use .playback without mixWithOthers to take audio focus
-            // Add .duckOthers to lower other audio instead of stopping it completely
-            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.duckOthers, .allowAirPlay, .allowBluetooth])
-            try audioSession.setActive(true)
+            // Use .playback for background playback support
+            // .mixWithOthers allows playing alongside other apps (like X when scrolling silently)
+            // .duckOthers will lower other audio when we're playing, but allow interruption by actual audio
+            // This combination means: keep playing unless another app actively plays audio
+            try audioSession.setCategory(
+                .playback,
+                mode: .moviePlayback,
+                options: [.mixWithOthers, .duckOthers, .allowAirPlay, .allowBluetooth, .allowBluetoothA2DP]
+            )
+            try audioSession.setActive(true, options: [])
+            print("✅ Audio session configured: playback + mixWithOthers + duckOthers")
         } catch {
-            print("Failed to configure audio session: \(error)")
+            print("❌ Failed to configure audio session: \(error)")
         }
     }
 }
