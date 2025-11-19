@@ -10,6 +10,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var viewModel = VideoPlayerViewModel()
     @State private var selectedTab = 0 // 0 = SoundCloud, 1 = Videos
+    @State private var isVideoTabInitialized = false
     @State private var shouldRestorePlayback = false
     @State private var restoredState: PlaybackState?
 
@@ -27,10 +28,21 @@ struct ContentView: View {
 
             // Videos Tab (now second)
             NavigationStack {
-                VideoPlayerView(
-                    shouldRestorePlayback: $shouldRestorePlayback,
-                    restoredState: $restoredState
-                )
+                if isVideoTabInitialized {
+                    VideoPlayerView(
+                        shouldRestorePlayback: $shouldRestorePlayback,
+                        restoredState: $restoredState
+                    )
+                } else {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .scaleEffect(1.2)
+                        Text("Loading videos…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
                 .tag(1)
                 .tabItem {
@@ -39,6 +51,11 @@ struct ContentView: View {
         }
         .onAppear {
             restoreLastPlaybackState()
+        }
+        .onChange(of: selectedTab) { _, newValue in
+            if newValue == 1 {
+                isVideoTabInitialized = true
+            }
         }
     }
 
@@ -49,14 +66,6 @@ struct ContentView: View {
         }
 
         print("🎯 Restoring playback: \(state.source.rawValue) - \(state.identifier)")
-
-        // Switch to appropriate tab
-        switch state.source {
-        case .soundcloud:
-            selectedTab = 0
-        case .video:
-            selectedTab = 1
-        }
 
         // Set state for child views to restore
         restoredState = state
