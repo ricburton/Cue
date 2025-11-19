@@ -1,4 +1,4 @@
-//
+    //
 //  SoundCloudTabView.swift
 //  Cue
 //
@@ -16,7 +16,15 @@ struct SoundCloudTabView: View {
     @State private var trackArtwork: [Int: UIImage] = [:]
     @State private var errorMessage: String?
     @State private var loadTask: Task<Void, Never>? // Track loading task to prevent concurrent loads
-    
+
+    @Binding var shouldRestorePlayback: Bool
+    @Binding var restoredState: PlaybackState?
+
+    init(shouldRestorePlayback: Binding<Bool> = .constant(false), restoredState: Binding<PlaybackState?> = .constant(nil)) {
+        self._shouldRestorePlayback = shouldRestorePlayback
+        self._restoredState = restoredState
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -166,6 +174,32 @@ struct SoundCloudTabView: View {
                     }
                 }
             }
+            .onChange(of: tracks) { oldValue, newValue in
+                // When tracks are loaded, check if we should restore playback
+                if shouldRestorePlayback, let state = restoredState, state.source == .soundcloud {
+                    restoreSoundCloudPlayback(state: state)
+                }
+            }
+        }
+    }
+
+    private func restoreSoundCloudPlayback(state: PlaybackState) {
+        // Find the track with the matching ID
+        guard let trackId = Int(state.identifier),
+              let track = tracks.first(where: { $0.id == trackId }) else {
+            print("⚠️ Could not find SoundCloud track with ID: \(state.identifier)")
+            shouldRestorePlayback = false
+            return
+        }
+
+        print("✅ Restoring SoundCloud playback: \(track.title) at \(state.position)s")
+
+        // Open the track to start playback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            self.selectedTrack = track
+            self.shouldRestorePlayback = false
+
+            // The SoundCloudPlayerView will seek to the position and auto-play
         }
     }
     

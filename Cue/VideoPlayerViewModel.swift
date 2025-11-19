@@ -22,10 +22,16 @@ class VideoPlayerViewModel: ObservableObject {
             loadVideos()
         }
     }
-    
+    @Published var isLoading = false  // Track loading state
+
     private let savedVideosKey = "savedVideoIdentifiers"
-    
+
     init() {
+        // Check if we have saved videos
+        if let identifiers = UserDefaults.standard.array(forKey: savedVideosKey) as? [String],
+           !identifiers.isEmpty {
+            isLoading = true  // Start in loading state if we have videos
+        }
         loadSavedVideos()
     }
     
@@ -45,6 +51,7 @@ class VideoPlayerViewModel: ObservableObject {
             // STEP 1: Load basic video info FAST (no thumbnails) - show videos immediately
             var quickVideos: [VideoItem] = []
             
+            // Load basic info first (very fast, no I/O)
             for identifier in identifiers {
                 let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
                 guard let asset = fetchResult.firstObject, asset.mediaType == .video else { continue }
@@ -54,51 +61,149 @@ class VideoPlayerViewModel: ObservableObject {
                 let name = asset.value(forKey: "filename") as? String ?? "Video"
                 let placeholderURL = URL(string: "placeholder://\(identifier)")!
                 
-                // Create video immediately WITHOUT thumbnail
+                // Create video WITHOUT thumbnail initially for fastest display
                 let video = VideoItem(
                     id: identifier,
                     name: name,
                     url: placeholderURL,
-                    thumbnail: nil, // Will load in background
+                    thumbnail: nil, // Will load lazily
                     duration: duration,
                     assetIdentifier: identifier
                 )
                 quickVideos.append(video)
             }
             
-            // Show videos immediately (sorted by duration)
+            // Show videos immediately (sorted by duration) - no thumbnails yet
             await MainActor.run {
                 self.videos = quickVideos.sorted { $0.duration > $1.duration }
+                self.isLoading = false  // Done loading basic info
             }
             
-            // STEP 2: Load thumbnails in parallel in background (high concurrency)
+            // STEP 1.5: Load thumbnails lazily with limited concurrency
+            // Reduced concurrency and batched updates to minimize UI jank
+            let maxConcurrent = 3  // Reduced from 6 to reduce CPU pressure
+            let batchSize = 3  // Update UI in batches instead of one-by-one
+
             await withTaskGroup(of: (String, UIImage?).self) { group in
-                // Load all thumbnails concurrently
-                for identifier in identifiers {
-                    group.addTask {
+                var index = 0
+                var pendingUpdates: [(identifier: String, thumbnail: UIImage?)] = []
+
+                // Start initial batch
+                for _ in 0..<min(maxConcurrent, identifiers.count) {
+                    guard index < identifiers.count else { break }
+                    let identifier = identifiers[index]
+                    index += 1
+
+                    group.addTask { [weak self] in
+                        guard let self = self else { return (identifier, nil) }
                         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
-                        guard let asset = fetchResult.firstObject else { return (identifier, nil) }
-                        let thumbnail = await self.generateThumbnail(for: asset)
+                        guard let asset = fetchResult.firstObject else {
+                            print("⚠️ Failed to fetch asset for identifier: \(identifier)")
+                            return (identifier, nil)
+                        }
+                        let thumbnail = await self.generateQuickThumbnail(for: asset)
+                        if thumbnail == nil {
+                            print("⚠️ Failed to generate thumbnail for: \(asset.value(forKey: "filename") as? String ?? "unknown")")
+                        }
                         return (identifier, thumbnail)
                     }
                 }
-                
-                // Update videos as thumbnails become available (immediately)
+
+                // Process results and start new tasks as they complete
                 for await (identifier, thumbnail) in group {
-                    await MainActor.run {
-                        if let index = self.videos.firstIndex(where: { $0.id == identifier }) {
-                            let existingVideo = self.videos[index]
-                            // Create new video with thumbnail
-                            let updatedVideo = VideoItem(
-                                id: existingVideo.id,
-                                name: existingVideo.name,
-                                url: existingVideo.url,
-                                thumbnail: thumbnail,
-                                duration: existingVideo.duration,
-                                assetIdentifier: existingVideo.assetIdentifier
-                            )
-                            self.videos[index] = updatedVideo
+                    // Collect updates in a batch
+                    pendingUpdates.append((identifier: identifier, thumbnail: thumbnail))
+
+                    // Apply batched updates to reduce UI churn
+                    if pendingUpdates.count >= batchSize || index >= identifiers.count {
+                        let updates = pendingUpdates
+                        pendingUpdates.removeAll()
+
+                        await MainActor.run {
+                            for update in updates {
+                                if let videoIndex = self.videos.firstIndex(where: { $0.id == update.identifier }) {
+                                    let existingVideo = self.videos[videoIndex]
+                                    if existingVideo.thumbnail == nil {
+                                        let updatedVideo = VideoItem(
+                                            id: existingVideo.id,
+                                            name: existingVideo.name,
+                                            url: existingVideo.url,
+                                            thumbnail: update.thumbnail,
+                                            duration: existingVideo.duration,
+                                            assetIdentifier: existingVideo.assetIdentifier
+                                        )
+                                        self.videos[videoIndex] = updatedVideo
+                                    }
+                                }
+                            }
                         }
+                    }
+
+                    // Start next task if available
+                    if index < identifiers.count {
+                        let nextIdentifier = identifiers[index]
+                        index += 1
+
+                        group.addTask { [weak self] in
+                            guard let self = self else { return (nextIdentifier, nil) }
+                            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [nextIdentifier], options: nil)
+                            guard let asset = fetchResult.firstObject else {
+                                print("⚠️ Failed to fetch asset for identifier: \(nextIdentifier)")
+                                return (nextIdentifier, nil)
+                            }
+                            let thumbnail = await self.generateQuickThumbnail(for: asset)
+                            if thumbnail == nil {
+                                print("⚠️ Failed to generate thumbnail for: \(asset.value(forKey: "filename") as? String ?? "unknown")")
+                            }
+                            return (nextIdentifier, thumbnail)
+                        }
+                    }
+                }
+
+                // Apply any remaining updates
+                if !pendingUpdates.isEmpty {
+                    await MainActor.run {
+                        for update in pendingUpdates {
+                            if let videoIndex = self.videos.firstIndex(where: { $0.id == update.identifier }) {
+                                let existingVideo = self.videos[videoIndex]
+                                if existingVideo.thumbnail == nil {
+                                    let updatedVideo = VideoItem(
+                                        id: existingVideo.id,
+                                        name: existingVideo.name,
+                                        url: existingVideo.url,
+                                        thumbnail: update.thumbnail,
+                                        duration: existingVideo.duration,
+                                        assetIdentifier: existingVideo.assetIdentifier
+                                    )
+                                    self.videos[videoIndex] = updatedVideo
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // STEP 1.75: Pre-generate scrubber thumbnails in background
+            // These are smaller and faster than preview videos, so do them first
+            Task.detached(priority: .utility) {
+                await ScrubberThumbnailCache.shared.preGenerateThumbnails(for: identifiers)
+            }
+
+            // STEP 2: Generate previews in background with heavy throttling
+            // Only generate one preview at a time to avoid overwhelming the system
+            Task.detached(priority: .background) {
+                for identifier in identifiers {
+                    // Check if preview already exists
+                    if !VideoPreviewCache.shared.hasPreview(for: identifier) {
+                        // Generate preview in background, but wait for each to complete
+                        // This prevents overwhelming the system during initial load
+                        await withCheckedContinuation { continuation in
+                            VideoPreviewCache.shared.generatePreview(for: identifier) { _ in
+                                continuation.resume()
+                            }
+                        }
+                        // Small delay between previews to further reduce system load
+                        try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
                     }
                 }
             }
@@ -142,10 +247,27 @@ class VideoPlayerViewModel: ObservableObject {
                 // Merge with existing videos, avoiding duplicates
                 let existingIds = Set(self.videos.map { $0.id })
                 let uniqueNewVideos = loadedVideos.filter { !existingIds.contains($0.id) }
-                
+
                 self.videos.append(contentsOf: uniqueNewVideos)
                 self.videos.sort { $0.duration > $1.duration }
                 // saveVideos() is called automatically via didSet
+            }
+
+            // Generate scrubber thumbnails for new videos (higher priority)
+            let newIdentifiers = loadedVideos.map { $0.assetIdentifier ?? $0.id }
+            Task.detached(priority: .utility) {
+                await ScrubberThumbnailCache.shared.preGenerateThumbnails(for: newIdentifiers)
+            }
+
+            // Generate previews for new videos in background (non-blocking)
+            for video in loadedVideos {
+                let assetIdentifier = video.assetIdentifier ?? video.id
+                // Generate preview in background - don't wait for it
+                Task.detached(priority: .background) {
+                    VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { _ in
+                        // Preview generated, will be used next time thumbnail loads
+                    }
+                }
             }
         }
     }
@@ -215,16 +337,72 @@ class VideoPlayerViewModel: ObservableObject {
         )
     }
     
+    private func generateQuickThumbnail(for asset: PHAsset) async -> UIImage? {
+        let options = PHImageRequestOptions()
+        options.isSynchronous = false
+        options.deliveryMode = .fastFormat  // Even faster than opportunistic
+        options.isNetworkAccessAllowed = false // Don't wait for network
+        options.resizeMode = .fast // Use fast resize
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+            var hasResumed = false
+            // Use very small size for fastest loading (80x80 for initial display)
+            let targetSize = CGSize(width: 80, height: 80)
+
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: targetSize,
+                contentMode: .aspectFill,
+                options: options
+            ) { image, info in
+                // Ensure we only resume once
+                guard !hasResumed else { return }
+
+                // Accept ANY image immediately (even degraded) for fastest display
+                if let image = image {
+                    hasResumed = true
+                    continuation.resume(returning: image)
+                    return
+                }
+
+                // Check for errors or cancellation
+                if let info = info {
+                    if let error = info[PHImageErrorKey] as? Error {
+                        print("⚠️ PHImageManager error: \(error.localizedDescription)")
+                        hasResumed = true
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    if let cancelled = info[PHImageCancelledKey] as? Bool, cancelled {
+                        hasResumed = true
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                }
+            }
+
+            // Reduced timeout to 0.5 seconds for faster failure recovery
+            Task {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if !hasResumed {
+                    hasResumed = true
+                    print("⚠️ Thumbnail generation timed out for asset")
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+    
     private func generateThumbnail(for asset: PHAsset) async -> UIImage? {
         let options = PHImageRequestOptions()
         options.isSynchronous = false
-        options.deliveryMode = .fastFormat // Use fastFormat for fastest loading
+        options.deliveryMode = .opportunistic // Accept degraded images immediately
         options.isNetworkAccessAllowed = false // Don't wait for network
         options.resizeMode = .fast // Use fast resize
         
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             var hasResumed = false
-            // Use much smaller size for faster loading (150x150 is plenty for thumbnails)
+            // Use smaller size for faster loading (150x150 is plenty for thumbnails)
             PHImageManager.default().requestImage(
                 for: asset,
                 targetSize: CGSize(width: 150, height: 150), // Smaller = faster
@@ -259,9 +437,9 @@ class VideoPlayerViewModel: ObservableObject {
                 }
             }
             
-            // Timeout after 2 seconds to prevent hanging
+            // Timeout after 1.5 seconds to prevent hanging
             Task {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !hasResumed {
                     hasResumed = true
                     continuation.resume(returning: nil)

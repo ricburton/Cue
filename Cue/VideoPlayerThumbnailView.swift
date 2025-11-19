@@ -28,7 +28,25 @@ struct VideoPlayerThumbnailView: UIViewRepresentable {
 final class PreviewContainerView: UIView {
     let playerLayer = AVPlayerLayer()
     private let loadingView = UIView()
+    private let loadingGradientLayer = CAGradientLayer()
     private let fadeView = UIView()
+    var assetIdentifier: String? {
+        didSet {
+            updateLoadingGradient()
+        }
+    }
+    
+    // Gentle sunrise color palette
+    private static let sunriseColors: [UIColor] = [
+        UIColor(red: 1.0, green: 0.95, blue: 0.85, alpha: 1.0), // Soft cream
+        UIColor(red: 1.0, green: 0.92, blue: 0.80, alpha: 1.0), // Warm peach
+        UIColor(red: 1.0, green: 0.88, blue: 0.75, alpha: 1.0), // Light coral
+        UIColor(red: 0.98, green: 0.85, blue: 0.70, alpha: 1.0), // Peach
+        UIColor(red: 0.95, green: 0.82, blue: 0.65, alpha: 1.0), // Apricot
+        UIColor(red: 0.92, green: 0.80, blue: 0.60, alpha: 1.0), // Warm orange
+        UIColor(red: 0.90, green: 0.78, blue: 0.55, alpha: 1.0), // Soft amber
+        UIColor(red: 0.88, green: 0.75, blue: 0.50, alpha: 1.0), // Golden
+    ]
     
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -42,25 +60,57 @@ final class PreviewContainerView: UIView {
     
     private func commonInit() {
         clipsToBounds = true
-        layer.cornerRadius = 3
+        layer.cornerRadius = 10
         layer.cornerCurve = .continuous
         
         playerLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(playerLayer)
         
-        loadingView.backgroundColor = UIColor(white: 0.3, alpha: 0.6)
+        // Setup loading view with gradient
         loadingView.alpha = 1.0
+        loadingGradientLayer.cornerRadius = 10
+        loadingGradientLayer.cornerCurve = .continuous
+        loadingView.layer.addSublayer(loadingGradientLayer)
         addSubview(loadingView)
         
         fadeView.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         fadeView.alpha = 1.0
         addSubview(fadeView)
+        
+        updateLoadingGradient()
+    }
+    
+    private func updateLoadingGradient() {
+        guard let assetIdentifier = assetIdentifier else {
+            // Default gradient if no identifier
+            loadingGradientLayer.colors = [
+                Self.sunriseColors[0].cgColor,
+                Self.sunriseColors[1].cgColor
+            ]
+            return
+        }
+        
+        // Use assetIdentifier to generate a consistent but unique gradient for each video
+        let hash = abs(assetIdentifier.hashValue)
+        let colorIndex1 = hash % Self.sunriseColors.count
+        let colorIndex2 = (hash + 1) % Self.sunriseColors.count
+        let colorIndex3 = (hash + 2) % Self.sunriseColors.count
+        
+        loadingGradientLayer.colors = [
+            Self.sunriseColors[colorIndex1].cgColor,
+            Self.sunriseColors[colorIndex2].cgColor,
+            Self.sunriseColors[colorIndex3].cgColor
+        ]
+        
+        loadingGradientLayer.startPoint = CGPoint(x: 0, y: 0)
+        loadingGradientLayer.endPoint = CGPoint(x: 1, y: 1)
     }
     
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds
         loadingView.frame = bounds
+        loadingGradientLayer.frame = bounds
         fadeView.frame = bounds
     }
     
@@ -124,12 +174,74 @@ final class Coordinator: NSObject {
     private func beginLoading(assetIdentifier: String) {
         currentAssetIdentifier = assetIdentifier
         cancelPendingWork()
+        container?.assetIdentifier = assetIdentifier // Set identifier for gradient
         container?.resetOverlays()
         container?.setLoading(visible: true, animated: false)
         container?.setFade(alpha: 1.0, duration: 0)
         isReady = false
         duration = 0
-        
+
+        // FASTEST: Check for cached static thumbnail first (synchronous!)
+        if let cachedThumbnail = ScrubberThumbnailCache.shared.loadThumbnail(for: assetIdentifier) {
+            // Display static thumbnail immediately - instant load!
+            displayStaticThumbnail(cachedThumbnail)
+            // Continue loading animated preview in background
+            loadAnimatedPreview(assetIdentifier: assetIdentifier)
+            return
+        }
+
+        // If no static thumbnail, fall back to normal flow
+        loadAnimatedPreview(assetIdentifier: assetIdentifier)
+    }
+
+    private func displayStaticThumbnail(_ thumbnail: UIImage) {
+        guard let container = container else { return }
+        // Create a simple image layer to display the thumbnail
+        let imageLayer = CALayer()
+        imageLayer.contents = thumbnail.cgImage
+        imageLayer.contentsGravity = .resizeAspectFill
+        imageLayer.frame = container.bounds
+        container.playerLayer.sublayers?.removeAll()
+        container.playerLayer.addSublayer(imageLayer)
+        container.setLoading(visible: false, animated: true)
+        container.setFade(alpha: 0.0, duration: fadeDuration)
+        isReady = true
+    }
+
+    private func loadAnimatedPreview(assetIdentifier: String) {
+        // First, check for cached preview
+        if let previewURL = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier) {
+            // Use cached preview - much faster!
+            let asset = AVAsset(url: previewURL)
+            preparePlayer(with: asset, isPreview: true)
+            return
+        }
+
+        // If no cached preview, generate it in background and use full video as fallback
+        // Start generating preview in background (non-blocking)
+        VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { [weak self] previewURL in
+            guard let self = self else { return }
+            // If preview was generated, use it
+            if let previewURL = previewURL {
+                DispatchQueue.main.async {
+                    // Only use preview if we're still loading the same asset
+                    if self.currentAssetIdentifier == assetIdentifier {
+                        let asset = AVAsset(url: previewURL)
+                        self.preparePlayer(with: asset, isPreview: true)
+                    }
+                }
+            } else {
+                // Fallback to full video if preview generation failed
+                self.loadFullVideo(assetIdentifier: assetIdentifier)
+            }
+        }
+
+        // Also start loading full video as immediate fallback (in case preview takes too long)
+        // But prioritize preview if it becomes available
+        loadFullVideo(assetIdentifier: assetIdentifier)
+    }
+    
+    private func loadFullVideo(assetIdentifier: String) {
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
         guard let asset = fetchResult.firstObject else { return }
         
@@ -144,22 +256,31 @@ final class Coordinator: NSObject {
         ) { [weak self] avAsset, _, _ in
             guard let self = self, let avAsset = avAsset else { return }
             DispatchQueue.main.async {
-                self.preparePlayer(with: avAsset)
+                // Only use full video if we don't have a preview ready
+                if self.currentAssetIdentifier == assetIdentifier && !self.isReady {
+                    self.preparePlayer(with: avAsset, isPreview: false)
+                }
             }
         }
     }
     
-    private func preparePlayer(with asset: AVAsset) {
+    private func preparePlayer(with asset: AVAsset, isPreview: Bool) {
         guard let container = container else { return }
+        
+        // Cancel any pending full video load if we have a preview
+        if isPreview, let requestID = assetRequestID {
+            PHImageManager.default().cancelImageRequest(requestID)
+            assetRequestID = nil
+        }
         
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 0
-        playerItem.preferredPeakBitRate = 1_000_000
+        playerItem.preferredPeakBitRate = isPreview ? 500_000 : 1_000_000 // Lower bitrate for previews
         playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         playerItem.seekingWaitsForVideoCompositionRendering = false
         
         let player = AVPlayer(playerItem: playerItem)
-        player.actionAtItemEnd = .pause
+        player.actionAtItemEnd = .none // We'll handle looping manually for previews
         player.isMuted = true
         player.automaticallyWaitsToMinimizeStalling = false
         
@@ -180,17 +301,52 @@ final class Coordinator: NSObject {
                 DispatchQueue.main.async {
                     self.statusObservation?.invalidate()
                     self.statusObservation = nil
-                    self.playerItemReady()
+                    self.playerItemReady(isPreview: isPreview)
                 }
             }
         }
     }
     
-    private func playerItemReady() {
+    private func playerItemReady(isPreview: Bool) {
         guard !isReady else { return }
         isReady = true
         container?.setLoading(visible: false, animated: true)
-        startInitialSnippet()
+        
+        if isPreview {
+            // For preview videos, just play from start and let it loop
+            startPreviewPlayback()
+        } else {
+            // For full videos, use the snippet-based playback
+            startInitialSnippet()
+        }
+    }
+    
+    private func startPreviewPlayback() {
+        guard let player = player else { return }
+        
+        // Seek to start and play
+        player.seek(to: .zero) { [weak self] finished in
+            guard let self = self, finished else { return }
+            player.play()
+            self.container?.setFade(alpha: 0.0, duration: self.fadeDuration)
+        }
+        
+        // Set up loop notification
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(previewDidLoop),
+            name: .AVPlayerItemDidPlayToEndTime,
+            object: player.currentItem
+        )
+    }
+    
+    @objc private func previewDidLoop() {
+        guard let player = player else { return }
+        player.seek(to: .zero) { finished in
+            if finished {
+                player.play()
+            }
+        }
     }
     
     private func startInitialSnippet() {
@@ -273,6 +429,9 @@ final class Coordinator: NSObject {
         
         statusObservation?.invalidate()
         statusObservation = nil
+        
+        // Remove loop notification observer
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
         
         player?.pause()
         player = nil
