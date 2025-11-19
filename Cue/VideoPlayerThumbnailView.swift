@@ -30,6 +30,7 @@ final class PreviewContainerView: UIView {
     private let loadingView = UIView()
     private let loadingGradientLayer = CAGradientLayer()
     private let fadeView = UIView()
+    private var staticImageLayer: CALayer?
     var assetIdentifier: String? {
         didSet {
             updateLoadingGradient()
@@ -108,12 +109,16 @@ final class PreviewContainerView: UIView {
     
     override func layoutSubviews() {
         super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
         loadingView.frame = bounds
         loadingGradientLayer.frame = bounds
         fadeView.frame = bounds
+        staticImageLayer?.frame = bounds
+        CATransaction.commit()
     }
-    
+
     func resetOverlays() {
         loadingView.alpha = 1.0
         fadeView.alpha = 1.0
@@ -144,6 +149,32 @@ final class PreviewContainerView: UIView {
         UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseInOut], animations: changes) { _ in
             completion?()
         }
+    }
+
+    func showStaticThumbnail(_ thumbnail: UIImage) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if staticImageLayer == nil {
+            let imageLayer = CALayer()
+            imageLayer.contentsGravity = .resizeAspectFill
+            imageLayer.masksToBounds = true
+            staticImageLayer = imageLayer
+            playerLayer.addSublayer(imageLayer)
+        }
+
+        staticImageLayer?.frame = bounds
+        staticImageLayer?.contents = thumbnail.cgImage
+
+        CATransaction.commit()
+    }
+
+    func clearStaticThumbnail() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        staticImageLayer?.removeFromSuperlayer()
+        staticImageLayer = nil
+        CATransaction.commit()
     }
 }
 
@@ -214,13 +245,7 @@ final class Coordinator: NSObject {
 
     private func displayStaticThumbnail(_ thumbnail: UIImage) {
         guard let container = container else { return }
-        // Create a simple image layer to display the thumbnail
-        let imageLayer = CALayer()
-        imageLayer.contents = thumbnail.cgImage
-        imageLayer.contentsGravity = .resizeAspectFill
-        imageLayer.frame = container.bounds
-        container.playerLayer.sublayers?.removeAll()
-        container.playerLayer.addSublayer(imageLayer)
+        container.showStaticThumbnail(thumbnail)
         container.setLoading(visible: false, animated: true)
         container.setFade(alpha: 0.0, duration: fadeDuration)
     }
@@ -294,6 +319,9 @@ final class Coordinator: NSObject {
         guard let container = container else { return }
 
         cancelFallback()
+
+        // Ensure the static thumbnail layer doesn't overlay the player once video is ready
+        container.clearStaticThumbnail()
 
         // Cancel any pending full video load if we have a preview
         if isPreview, let requestID = assetRequestID {
