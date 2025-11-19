@@ -558,7 +558,7 @@ struct VideoPlayerDetailView: View {
                     do {
                         let audioSession = AVAudioSession.sharedInstance()
                         // Ensure category is set correctly
-                        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
                         // Keep session active - use empty options to ensure session stays active
                         try audioSession.setActive(true, options: [])
                     } catch {
@@ -594,7 +594,7 @@ struct VideoPlayerDetailView: View {
                 // Ensure audio session is active in background
                 do {
                     let audioSession = AVAudioSession.sharedInstance()
-                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
                     try audioSession.setActive(true, options: [])
                 } catch {
                     print("Failed to keep audio session active in background: \(error)")
@@ -702,7 +702,7 @@ struct VideoPlayerDetailView: View {
             
             // Use .playback category which allows background audio/video playback
             // This is critical - .playback category allows background playback
-            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
+            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
             
             // Activate the session - this is critical for background playback
             try audioSession.setActive(true)
