@@ -205,6 +205,7 @@ struct VideoThumbnailView: View {
     let height: CGFloat
     let onTap: () -> Void
     @State private var shouldLoadVideoPreview = false
+    @State private var hasStartedPreview = false
     
     var body: some View {
         Button(action: onTap) {
@@ -254,12 +255,10 @@ struct VideoThumbnailView: View {
             .frame(width: width, height: height)
             .contentShape(Rectangle())
             .onAppear {
-                // Load video preview when item appears (no delay for better UX)
+                // Load video preview once and keep it alive to avoid reloads when switching tabs
+                guard !hasStartedPreview else { return }
+                hasStartedPreview = true
                 shouldLoadVideoPreview = true
-            }
-            .onDisappear {
-                // Stop loading video preview when item disappears to save resources
-                shouldLoadVideoPreview = false
             }
         }
         .buttonStyle(PlainButtonStyle())
