@@ -1187,11 +1187,14 @@ struct VideoPlayerExpandedView: View {
                             print("Video ended, dismissing and selecting next video")
                             // Get current video before dismissing
                             let currentVideo = self.video
-                            
+
                             // Pause the player and clean up
                             self.player?.pause()
                             self.stopPlayerImmediately()
-                            
+
+                            // Ensure the next video auto-plays even when coming from the lock screen
+                            VideoPlayerExpandedView.shouldAutoPlayNextVideo = true
+
                             // Dismiss current player, then select and start next video
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                                 self.onDismiss()
@@ -1274,11 +1277,14 @@ struct VideoPlayerExpandedView: View {
                 print("Video ended, dismissing and selecting next video")
                 // Get current video before dismissing
                 let currentVideo = self.video
-                
+
                 // Pause the player and clean up
                 self.player?.pause()
                 self.stopPlayerImmediately()
-                
+
+                // Ensure the next video auto-plays even when coming from the lock screen
+                VideoPlayerExpandedView.shouldAutoPlayNextVideo = true
+
                 // Dismiss current player, then select and start next video
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                     self.onDismiss()
