@@ -67,9 +67,9 @@ class VideoPlayerViewModel: ObservableObject {
                 quickVideos.append(video)
             }
             
-            // Show videos immediately (sorted by duration) - no thumbnails yet
+            // Show videos immediately (preserve saved order) - no thumbnails yet
             await MainActor.run {
-                self.videos = quickVideos.sorted { $0.duration > $1.duration }
+                self.videos = quickVideos
             }
             
             // STEP 1.5: Load thumbnails lazily with limited concurrency
@@ -184,7 +184,6 @@ class VideoPlayerViewModel: ObservableObject {
                 let uniqueNewVideos = loadedVideos.filter { !existingIds.contains($0.id) }
                 
                 self.videos.append(contentsOf: uniqueNewVideos)
-                self.videos.sort { $0.duration > $1.duration }
                 // saveVideos() is called automatically via didSet
             }
             

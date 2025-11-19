@@ -11,6 +11,7 @@ import AVKit
 import Photos
 import AVFoundation
 import MediaPlayer
+import UniformTypeIdentifiers
 
 // Shared player manager to ensure only one video plays at a time
 class VideoPlayerManager {
@@ -42,6 +43,8 @@ struct VideoPlayerView: View {
     @State private var showVideoPicker = false
     @State private var showPlusButton = true
     @State private var isDismissing = false
+    @State private var isReorderMode = false
+    @State private var draggingVideo: VideoItem?
     @Namespace private var videoNamespace
     
     var body: some View {
@@ -89,7 +92,31 @@ struct VideoPlayerView: View {
                                             showPlusButton = false
                                         }
                                     }
+                                    .modifier(JiggleEffect(isActive: isReorderMode))
+                                    .opacity(draggingVideo?.id == video.id ? 0.85 : 1.0)
+                                    .scaleEffect(draggingVideo?.id == video.id ? 1.03 : 1.0)
                                     .id(video.id)
+                                    .onLongPressGesture(minimumDuration: 0.35) {
+                                        let generator = UIImpactFeedbackGenerator(style: .light)
+                                        generator.impactOccurred()
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                                            isReorderMode = true
+                                            draggingVideo = video
+                                        }
+                                    }
+                                    .onDrag {
+                                        draggingVideo = video
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                                            isReorderMode = true
+                                        }
+                                        return NSItemProvider(object: video.id as NSString)
+                                    }
+                                    .onDrop(of: [UTType.text], delegate: VideoDropDelegate(
+                                        currentVideo: video,
+                                        videos: $viewModel.videos,
+                                        draggingVideo: $draggingVideo,
+                                        isReorderMode: $isReorderMode
+                                    ))
                                 }
                             }
                             .padding(padding)
@@ -2734,4 +2761,69 @@ struct VideoPlayerDetailView: View {
 
 #Preview {
     VideoPlayerView()
+}
+
+private struct JiggleEffect: ViewModifier {
+    let isActive: Bool
+    @State private var wiggle = false
+
+    func body(content: Content) -> some View {
+        content
+            .rotationEffect(.degrees(isActive ? (wiggle ? 2.5 : -2.5) : 0))
+            .offset(x: isActive ? (wiggle ? 1.5 : -1.5) : 0)
+            .animation(
+                isActive
+                    ? .easeInOut(duration: 0.15).repeatForever(autoreverses: true)
+                    : .default,
+                value: wiggle
+            )
+            .onAppear {
+                if isActive {
+                    wiggle.toggle()
+                }
+            }
+            .onChange(of: isActive) { active in
+                if active {
+                    wiggle.toggle()
+                } else {
+                    wiggle = false
+                }
+            }
+    }
+}
+
+private struct VideoDropDelegate: DropDelegate {
+    let currentVideo: VideoItem
+    @Binding var videos: [VideoItem]
+    @Binding var draggingVideo: VideoItem?
+    @Binding var isReorderMode: Bool
+
+    func performDrop(info: DropInfo) -> Bool {
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                draggingVideo = nil
+                isReorderMode = false
+            }
+        }
+        return true
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let draggingVideo, draggingVideo != currentVideo else { return }
+
+        guard
+            let fromIndex = videos.firstIndex(of: draggingVideo),
+            let toIndex = videos.firstIndex(of: currentVideo)
+        else { return }
+
+        if videos[toIndex] != draggingVideo {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                videos.move(fromOffsets: IndexSet(integer: fromIndex), toOffset: toIndex > fromIndex ? toIndex + 1 : toIndex)
+            }
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
 }
