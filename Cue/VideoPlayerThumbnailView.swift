@@ -155,25 +155,43 @@ final class Coordinator: NSObject {
     private var statusObservation: NSKeyValueObservation?
     private var snippetWorkItem: DispatchWorkItem?
     private var assetRequestID: PHImageRequestID?
+    private var loadingTask: Task<Void, Never>?
+    private var loadToken: PreviewLoadCoordinator.Token?
+    private var fallbackWorkItem: DispatchWorkItem?
     private var duration: Double = 0
     private var isTransitioning = false
     private var isReady = false
-    
+
     private let snippetLength: Double = 3.0
     private let fadeDuration: TimeInterval = 0.35
-    
+
     func attach(to container: PreviewContainerView) {
         self.container = container
     }
-    
+
     func loadIfNeeded(assetIdentifier: String) {
         guard currentAssetIdentifier != assetIdentifier || player == nil else { return }
-        beginLoading(assetIdentifier: assetIdentifier)
+
+        cancelPendingWork()
+
+        loadingTask?.cancel()
+        loadingTask = Task { [weak self] in
+            guard let self = self else { return }
+            let token = await PreviewLoadCoordinator.shared.acquireSlot(for: assetIdentifier)
+            guard !Task.isCancelled else {
+                await PreviewLoadCoordinator.shared.release(token)
+                return
+            }
+
+            await MainActor.run {
+                self.loadToken = token
+                self.beginLoading(assetIdentifier: assetIdentifier)
+            }
+        }
     }
-    
+
     private func beginLoading(assetIdentifier: String) {
         currentAssetIdentifier = assetIdentifier
-        cancelPendingWork()
         container?.assetIdentifier = assetIdentifier // Set identifier for gradient
         container?.resetOverlays()
         container?.setLoading(visible: true, animated: false)
@@ -205,7 +223,6 @@ final class Coordinator: NSObject {
         container.playerLayer.addSublayer(imageLayer)
         container.setLoading(visible: false, animated: true)
         container.setFade(alpha: 0.0, duration: fadeDuration)
-        isReady = true
     }
 
     private func loadAnimatedPreview(assetIdentifier: String) {
@@ -217,6 +234,8 @@ final class Coordinator: NSObject {
             return
         }
 
+        scheduleFallbackLoad(for: assetIdentifier)
+
         // If no cached preview, generate it in background and use full video as fallback
         // Start generating preview in background (non-blocking)
         VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { [weak self] previewURL in
@@ -226,25 +245,26 @@ final class Coordinator: NSObject {
                 DispatchQueue.main.async {
                     // Only use preview if we're still loading the same asset
                     if self.currentAssetIdentifier == assetIdentifier {
+                        self.cancelFallback()
                         let asset = AVAsset(url: previewURL)
                         self.preparePlayer(with: asset, isPreview: true)
                     }
                 }
             } else {
                 // Fallback to full video if preview generation failed
-                self.loadFullVideo(assetIdentifier: assetIdentifier)
+                self.loadFullVideoIfNeeded(assetIdentifier: assetIdentifier)
             }
         }
-
-        // Also start loading full video as immediate fallback (in case preview takes too long)
-        // But prioritize preview if it becomes available
-        loadFullVideo(assetIdentifier: assetIdentifier)
     }
-    
-    private func loadFullVideo(assetIdentifier: String) {
+
+    private func loadFullVideoIfNeeded(assetIdentifier: String) {
+        guard !isReady else { return }
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
-        guard let asset = fetchResult.firstObject else { return }
-        
+        guard let asset = fetchResult.firstObject else {
+            finishLoading()
+            return
+        }
+
         let options = PHVideoRequestOptions()
         options.deliveryMode = .fastFormat
         options.isNetworkAccessAllowed = false
@@ -254,11 +274,17 @@ final class Coordinator: NSObject {
             forVideo: asset,
             options: options
         ) { [weak self] avAsset, _, _ in
-            guard let self = self, let avAsset = avAsset else { return }
+            guard let self = self else { return }
+            guard let avAsset = avAsset else {
+                self.finishLoading()
+                return
+            }
             DispatchQueue.main.async {
                 // Only use full video if we don't have a preview ready
                 if self.currentAssetIdentifier == assetIdentifier && !self.isReady {
                     self.preparePlayer(with: avAsset, isPreview: false)
+                } else {
+                    self.finishLoading()
                 }
             }
         }
@@ -266,7 +292,9 @@ final class Coordinator: NSObject {
     
     private func preparePlayer(with asset: AVAsset, isPreview: Bool) {
         guard let container = container else { return }
-        
+
+        cancelFallback()
+
         // Cancel any pending full video load if we have a preview
         if isPreview, let requestID = assetRequestID {
             PHImageManager.default().cancelImageRequest(requestID)
@@ -310,8 +338,9 @@ final class Coordinator: NSObject {
     private func playerItemReady(isPreview: Bool) {
         guard !isReady else { return }
         isReady = true
+        finishLoading()
         container?.setLoading(visible: false, animated: true)
-        
+
         if isPreview {
             // For preview videos, just play from start and let it loop
             startPreviewPlayback()
@@ -417,8 +446,34 @@ final class Coordinator: NSObject {
         let start = Double.random(in: 0...maxStart)
         return CMTime(seconds: start, preferredTimescale: 600)
     }
-    
+
+    private func scheduleFallbackLoad(for assetIdentifier: String) {
+        cancelFallback()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.loadFullVideoIfNeeded(assetIdentifier: assetIdentifier)
+        }
+        fallbackWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: workItem)
+    }
+
+    private func cancelFallback() {
+        fallbackWorkItem?.cancel()
+        fallbackWorkItem = nil
+    }
+
+    private func finishLoading() {
+        cancelFallback()
+        if let token = loadToken {
+            Task { await PreviewLoadCoordinator.shared.release(token) }
+            loadToken = nil
+        }
+    }
+
     private func cancelPendingWork() {
+        loadingTask?.cancel()
+        loadingTask = nil
+        cancelFallback()
+        finishLoading()
         if let requestID = assetRequestID {
             PHImageManager.default().cancelImageRequest(requestID)
             assetRequestID = nil
