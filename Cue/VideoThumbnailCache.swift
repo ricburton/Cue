@@ -110,9 +110,15 @@ actor VideoThumbnailCache {
         imageGenerator.appliesPreferredTrackTransform = true
         imageGenerator.requestedTimeToleranceAfter = .zero
         imageGenerator.requestedTimeToleranceBefore = .zero
-        
-        // Set a reasonable maximum size for thumbnails
-        imageGenerator.maximumSize = CGSize(width: 160, height: 120) // 2x the display size
+
+        // Set higher resolution for better quality on retina displays
+        // Using 360x270 (3x the timeline display size) for crisp rendering
+        imageGenerator.maximumSize = CGSize(width: 360, height: 270)
+
+        // Enable better rendering quality
+        if #available(iOS 16.0, *) {
+            imageGenerator.apertureMode = .cleanAperture  // Use clean aperture for better framing
+        }
         
         let time = CMTime(seconds: timestamp, preferredTimescale: 600)
         

@@ -25,11 +25,16 @@ class VideoPlayerViewModel: ObservableObject {
     @Published var isLoading = false  // Track loading state
 
     private let imageManager = PHCachingImageManager()
-    private let quickThumbnailSize = CGSize(width: 80, height: 80)
-    private let regularThumbnailSize = CGSize(width: 150, height: 150)
+    // Increased thumbnail sizes for better quality on retina displays
+    // Using 3x scale for crisp rendering on modern iOS devices
+    private let quickThumbnailSize = CGSize(width: 240, height: 240)  // 3x increase for initial load
+    private let regularThumbnailSize = CGSize(width: 450, height: 450)  // 3x increase for cached thumbnails
     private let savedVideosKey = "savedVideoIdentifiers"
 
     init() {
+        // Configure image manager for better quality
+        imageManager.allowsCachingHighQualityImages = true
+
         // Check if we have saved videos
         if let identifiers = UserDefaults.standard.array(forKey: savedVideosKey) as? [String],
            !identifiers.isEmpty {
@@ -110,8 +115,8 @@ class VideoPlayerViewModel: ObservableObject {
             }
             
             // STEP 1.5: Load thumbnails lazily with limited concurrency
-            // Reduced concurrency and batched updates to minimize UI jank
-            let maxConcurrent = 3  // Reduced from 6 to reduce CPU pressure
+            // Optimized for instant display with opportunistic loading
+            let maxConcurrent = 6  // Increased back to 6 for faster loading
             let batchSize = 3  // Update UI in batches instead of one-by-one
 
             await withTaskGroup(of: (String, UIImage?).self) { group in
@@ -368,13 +373,13 @@ class VideoPlayerViewModel: ObservableObject {
     private func generateQuickThumbnail(for asset: PHAsset) async -> UIImage? {
         let options = PHImageRequestOptions()
         options.isSynchronous = false
-        options.deliveryMode = .fastFormat  // Even faster than opportunistic
+        options.deliveryMode = .opportunistic  // Accept degraded images immediately for instant display
         options.isNetworkAccessAllowed = false // Don't wait for network
-        options.resizeMode = .fast // Use fast resize
+        options.resizeMode = .fast // Use fast resize for instant loading
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             var hasResumed = false
-            // Use very small size for fastest loading (80x80 for initial display)
+            // Use higher resolution (240x240) for crisp display on retina screens
             imageManager.requestImage(
                 for: asset,
                 targetSize: quickThumbnailSize,
@@ -384,7 +389,7 @@ class VideoPlayerViewModel: ObservableObject {
                 // Ensure we only resume once
                 guard !hasResumed else { return }
 
-                // Accept ANY image immediately (even degraded) for fastest display
+                // Accept ANY image immediately (even degraded) for instant display
                 if let image = image {
                     hasResumed = true
                     continuation.resume(returning: image)
@@ -407,9 +412,9 @@ class VideoPlayerViewModel: ObservableObject {
                 }
             }
 
-            // Reduced timeout to 0.5 seconds for faster failure recovery
+            // Very short timeout (0.3s) for instant failure recovery
             Task {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 if !hasResumed {
                     hasResumed = true
                     print("⚠️ Thumbnail generation timed out for asset")
@@ -422,40 +427,36 @@ class VideoPlayerViewModel: ObservableObject {
     private func generateThumbnail(for asset: PHAsset) async -> UIImage? {
         let options = PHImageRequestOptions()
         options.isSynchronous = false
-        options.deliveryMode = .opportunistic // Accept degraded images immediately
+        options.deliveryMode = .highQualityFormat // Use high quality for cached thumbnails
         options.isNetworkAccessAllowed = false // Don't wait for network
-        options.resizeMode = .fast // Use fast resize
+        options.resizeMode = .exact // Use exact resize for better quality
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             var hasResumed = false
-            // Use smaller size for faster loading (150x150 is plenty for thumbnails)
+            // Use higher resolution (450x450) for excellent quality on retina displays
             imageManager.requestImage(
                 for: asset,
-                targetSize: regularThumbnailSize, // Smaller = faster
+                targetSize: regularThumbnailSize,
                 contentMode: .aspectFill,
                 options: options
             ) { image, info in
                 // Ensure we only resume once
                 guard !hasResumed else { return }
-                
-                // Accept degraded images immediately for faster display
+
+                // Check for cancellation
                 if let info = info {
                     if let cancelled = info[PHImageCancelledKey] as? Bool, cancelled {
                         hasResumed = true
                         continuation.resume(returning: nil)
                         return
                     }
-                    // Accept degraded images for faster initial display
+                    // Skip degraded images - wait for high quality
                     if let degraded = info[PHImageResultIsDegradedKey] as? Bool, degraded {
-                        if let image = image {
-                            hasResumed = true
-                            continuation.resume(returning: image)
-                            return
-                        }
+                        return  // Wait for better quality
                     }
                 }
-                
-                // If we have an image, use it immediately
+
+                // Use high-quality image when ready
                 if let image = image {
                     hasResumed = true
                     continuation.resume(returning: image)
@@ -463,9 +464,9 @@ class VideoPlayerViewModel: ObservableObject {
                 }
             }
             
-            // Timeout after 1.5 seconds to prevent hanging
+            // Timeout for high-quality images (2 seconds for better responsiveness)
             Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if !hasResumed {
                     hasResumed = true
                     continuation.resume(returning: nil)

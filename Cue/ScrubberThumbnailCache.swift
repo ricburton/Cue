@@ -28,7 +28,7 @@ actor ScrubberThumbnailCache {
 
     /// Get the cached thumbnail path for a video asset
     private func thumbnailPath(for assetIdentifier: String) -> URL {
-        return cacheDirectory.appendingPathComponent("\(assetIdentifier).png")
+        return cacheDirectory.appendingPathComponent("\(assetIdentifier).jpg")
     }
 
     /// Check if a thumbnail exists for the asset
@@ -41,7 +41,7 @@ actor ScrubberThumbnailCache {
     nonisolated func loadThumbnail(for assetIdentifier: String) -> UIImage? {
         let cachesPath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let cacheDir = cachesPath.appendingPathComponent("ScrubberThumbnails", isDirectory: true)
-        let path = cacheDir.appendingPathComponent("\(assetIdentifier).png")
+        let path = cacheDir.appendingPathComponent("\(assetIdentifier).jpg")
 
         guard FileManager.default.fileExists(atPath: path.path) else { return nil }
         return UIImage(contentsOfFile: path.path)
@@ -84,10 +84,11 @@ actor ScrubberThumbnailCache {
             options.isNetworkAccessAllowed = true  // Allow network for iCloud videos
             options.resizeMode = .exact
 
-            // Request reasonable size thumbnail (150x150 is good for scrubber)
+            // Request higher resolution thumbnail for better quality (300x300 for retina displays)
+            // This is 2x the display size for crisp rendering on high-DPI screens
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 150, height: 150),
+                targetSize: CGSize(width: 300, height: 300),
                 contentMode: .aspectFill,
                 options: options
             ) { image, info in
@@ -117,11 +118,11 @@ actor ScrubberThumbnailCache {
             return
         }
 
-        // Save to disk as PNG
+        // Save to disk as high-quality JPEG (better quality/size ratio than PNG)
         let path = thumbnailPath(for: assetIdentifier)
-        if let pngData = thumbnail.pngData() {
+        if let jpegData = thumbnail.jpegData(compressionQuality: 0.92) {
             do {
-                try pngData.write(to: path)
+                try jpegData.write(to: path)
                 print("✅ ScrubberCache: Saved thumbnail for asset: \(asset.value(forKey: "filename") as? String ?? assetIdentifier)")
             } catch {
                 print("⚠️ ScrubberCache: Failed to write thumbnail: \(error.localizedDescription)")
