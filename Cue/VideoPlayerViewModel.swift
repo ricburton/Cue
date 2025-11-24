@@ -115,8 +115,8 @@ class VideoPlayerViewModel: ObservableObject {
             }
             
             // STEP 1.5: Load thumbnails lazily with limited concurrency
-            // Reduced concurrency and batched updates to minimize UI jank
-            let maxConcurrent = 3  // Reduced from 6 to reduce CPU pressure
+            // Optimized for instant display with opportunistic loading
+            let maxConcurrent = 6  // Increased back to 6 for faster loading
             let batchSize = 3  // Update UI in batches instead of one-by-one
 
             await withTaskGroup(of: (String, UIImage?).self) { group in
@@ -373,9 +373,9 @@ class VideoPlayerViewModel: ObservableObject {
     private func generateQuickThumbnail(for asset: PHAsset) async -> UIImage? {
         let options = PHImageRequestOptions()
         options.isSynchronous = false
-        options.deliveryMode = .highQualityFormat  // Use high quality even for quick thumbnails
+        options.deliveryMode = .opportunistic  // Accept degraded images immediately for instant display
         options.isNetworkAccessAllowed = false // Don't wait for network
-        options.resizeMode = .exact // Use exact resize for better quality
+        options.resizeMode = .fast // Use fast resize for instant loading
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             var hasResumed = false
@@ -389,7 +389,7 @@ class VideoPlayerViewModel: ObservableObject {
                 // Ensure we only resume once
                 guard !hasResumed else { return }
 
-                // Accept ANY image immediately (even degraded) for fastest display
+                // Accept ANY image immediately (even degraded) for instant display
                 if let image = image {
                     hasResumed = true
                     continuation.resume(returning: image)
@@ -412,9 +412,9 @@ class VideoPlayerViewModel: ObservableObject {
                 }
             }
 
-            // Reduced timeout to 0.5 seconds for faster failure recovery
+            // Very short timeout (0.3s) for instant failure recovery
             Task {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 if !hasResumed {
                     hasResumed = true
                     print("⚠️ Thumbnail generation timed out for asset")
@@ -464,9 +464,9 @@ class VideoPlayerViewModel: ObservableObject {
                 }
             }
             
-            // Increased timeout for high-quality images (3 seconds)
+            // Timeout for high-quality images (2 seconds for better responsiveness)
             Task {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if !hasResumed {
                     hasResumed = true
                     continuation.resume(returning: nil)
