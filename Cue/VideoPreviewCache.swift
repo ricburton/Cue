@@ -55,9 +55,9 @@ class VideoPreviewCache {
             return
         }
         
-        // Request the video asset
+        // Request the video asset with high quality
         let options = PHVideoRequestOptions()
-        options.deliveryMode = .fastFormat
+        options.deliveryMode = .highQualityFormat  // Use high quality for better preview rendering
         options.isNetworkAccessAllowed = false
         
         PHImageManager.default().requestAVAsset(
@@ -163,10 +163,15 @@ class VideoPreviewCache {
         let naturalSize = try? await sourceVideoTrack.load(.naturalSize)
         let preferredTransform = try? await sourceVideoTrack.load(.preferredTransform)
         
-        // Create video composition for proper orientation
+        // Create video composition for proper orientation with enhanced settings
         let videoComposition = AVMutableVideoComposition()
         videoComposition.renderSize = naturalSize ?? CGSize(width: 1920, height: 1080)
-        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
+        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)  // 30 fps for smooth playback
+
+        // Enable better rendering quality
+        if #available(iOS 16.0, *) {
+            videoComposition.sourceSampleDataTrackIDs = nil  // Use all available tracks
+        }
         
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = CMTimeRange(start: .zero, duration: composition.duration)
@@ -183,18 +188,24 @@ class VideoPreviewCache {
         
         // Remove existing file if it exists
         try? fileManager.removeItem(at: outputURL)
-        
+
+        // Use high quality preset for better rendering
         guard let exportSession = AVAssetExportSession(
             asset: composition,
-            presetName: AVAssetExportPresetMediumQuality
+            presetName: AVAssetExportPresetHighQuality  // Upgraded from MediumQuality
         ) else {
             return nil
         }
-        
+
         exportSession.outputURL = outputURL
         exportSession.outputFileType = .mp4
         exportSession.videoComposition = videoComposition
         exportSession.shouldOptimizeForNetworkUse = true
+
+        // Set metadata for better playback
+        if #available(iOS 16.0, *) {
+            exportSession.metadata = []  // Clear metadata to reduce overhead
+        }
         
         await exportSession.export()
         

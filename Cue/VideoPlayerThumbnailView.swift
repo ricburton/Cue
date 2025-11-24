@@ -63,8 +63,19 @@ final class PreviewContainerView: UIView {
         clipsToBounds = true
         layer.cornerRadius = 10
         layer.cornerCurve = .continuous
-        
+
+        // Enhanced rendering settings for better quality
         playerLayer.videoGravity = .resizeAspectFill
+        playerLayer.needsDisplayOnBoundsChange = true
+
+        // Enable better rendering quality
+        if #available(iOS 17.0, *) {
+            playerLayer.pixelBufferAttributes = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+        }
+
         layer.addSublayer(playerLayer)
         
         // Setup loading view with gradient
@@ -291,7 +302,7 @@ final class Coordinator: NSObject {
         }
 
         let options = PHVideoRequestOptions()
-        options.deliveryMode = .fastFormat
+        options.deliveryMode = .highQualityFormat  // Better quality for rendering
         options.isNetworkAccessAllowed = false
         options.version = .original
         
@@ -331,14 +342,25 @@ final class Coordinator: NSObject {
         
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 0
-        playerItem.preferredPeakBitRate = isPreview ? 500_000 : 1_000_000 // Lower bitrate for previews
+        // Significantly increased bitrate for better quality rendering
+        playerItem.preferredPeakBitRate = isPreview ? 2_500_000 : 5_000_000 // 5x higher quality
         playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         playerItem.seekingWaitsForVideoCompositionRendering = false
-        
+
+        // Enhanced video composition settings for better rendering
+        if #available(iOS 16.0, *) {
+            playerItem.preferredMaximumResolution = CGSize(width: 1920, height: 1080)
+        }
+
         let player = AVPlayer(playerItem: playerItem)
         player.actionAtItemEnd = .none // We'll handle looping manually for previews
         player.isMuted = true
         player.automaticallyWaitsToMinimizeStalling = false
+
+        // Enable better rendering quality
+        if #available(iOS 16.0, *) {
+            player.appliesMediaSelectionCriteriaAutomatically = true
+        }
         
         container.playerLayer.player = player
         self.player = player
