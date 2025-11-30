@@ -261,9 +261,6 @@ class CustomVideoPickerViewModel: ObservableObject {
                 self.isLoading = false
                 print("Loaded \(self.videos.count) videos")
             }
-            
-            // Load thumbnails in background
-            await loadThumbnails(for: videoItems)
         }
     }
     
@@ -271,7 +268,7 @@ class CustomVideoPickerViewModel: ObservableObject {
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = false
         options.deliveryMode = .fastFormat
-        
+
         return await withCheckedContinuation { continuation in
             PHImageManager.default().requestAVAsset(
                 forVideo: asset,
@@ -287,101 +284,9 @@ class CustomVideoPickerViewModel: ObservableObject {
                         return
                     }
                 }
-                
+
                 // If we got an asset, it's local
                 continuation.resume(returning: avAsset != nil)
-            }
-        }
-    }
-    
-    private func loadThumbnails(for videoItems: [VideoItem]) async {
-        let maxConcurrent = 5
-        var currentIndex = 0
-        
-        while currentIndex < videoItems.count {
-            let batchSize = min(maxConcurrent, videoItems.count - currentIndex)
-            let batch = Array(videoItems[currentIndex..<(currentIndex + batchSize)])
-            
-            await withTaskGroup(of: (String, UIImage?).self) { group in
-                for video in batch {
-                    group.addTask {
-                        if let assetIdentifier = video.assetIdentifier {
-                            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
-                            if let asset = fetchResult.firstObject {
-                                let thumbnail = await self.generateThumbnail(for: asset)
-                                return (video.id, thumbnail)
-                            }
-                        }
-                        return (video.id, nil)
-                    }
-                }
-                
-                var updatedVideos = self.videos
-                for await (videoId, thumbnail) in group {
-                    if let index = updatedVideos.firstIndex(where: { $0.id == videoId }) {
-                        updatedVideos[index] = VideoItem(
-                            id: updatedVideos[index].id,
-                            name: updatedVideos[index].name,
-                            url: updatedVideos[index].url,
-                            thumbnail: thumbnail,
-                            duration: updatedVideos[index].duration,
-                            assetIdentifier: updatedVideos[index].assetIdentifier
-                        )
-                    }
-                }
-                
-                await MainActor.run {
-                    self.videos = updatedVideos
-                }
-            }
-            
-            currentIndex += batchSize
-        }
-    }
-    
-    private func generateThumbnail(for asset: PHAsset) async -> UIImage? {
-        let options = PHImageRequestOptions()
-        options.isSynchronous = false
-        options.deliveryMode = .opportunistic
-        options.isNetworkAccessAllowed = false
-        options.resizeMode = .fast
-        
-        let size = UIScreen.main.bounds.width / 3
-        
-        return await withCheckedContinuation { continuation in
-            var hasResumed = false
-            
-            let requestId = PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: size, height: size),
-                contentMode: .aspectFill,
-                options: options
-            ) { image, info in
-                guard !hasResumed else { return }
-                
-                if let info = info {
-                    if let cancelled = info[PHImageCancelledKey] as? Bool, cancelled {
-                        hasResumed = true
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    if let degraded = info[PHImageResultIsDegradedKey] as? Bool, degraded {
-                        return // Wait for non-degraded version
-                    }
-                }
-                
-                hasResumed = true
-                continuation.resume(returning: image)
-            }
-            
-            // Timeout after 5 seconds
-            Task {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                if !hasResumed {
-                    PHImageManager.default().cancelImageRequest(requestId)
-                    hasResumed = true
-                    continuation.resume(returning: nil)
-                }
             }
         }
     }

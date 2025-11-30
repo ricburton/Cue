@@ -158,18 +158,17 @@ struct IntervalThumbnailView: View {
     }
 
     private func formatTimestamp(_ timestamp: TimeInterval) -> String {
-        let totalMinutes = Int(timestamp) / 60
+        // Round to nearest minute
+        let totalMinutes = Int((timestamp + 30) / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
 
-        if totalMinutes < 60 {
-            return "\(totalMinutes)m"
+        if hours > 0 && minutes > 0 {
+            return "\(hours)h \(minutes)m"
+        } else if hours > 0 {
+            return "\(hours)h"
         } else {
-            let hours = totalMinutes / 60
-            let remainingMinutes = totalMinutes % 60
-            if remainingMinutes == 0 {
-                return "\(hours)h"
-            } else {
-                return "\(hours)h\(remainingMinutes)m"
-            }
+            return "\(max(1, minutes))m"
         }
     }
 }

@@ -14,7 +14,8 @@ struct SoundCloudPlayerView: View {
     let track: SoundCloudTrack
     let allTracks: [SoundCloudTrack]
     let onDismiss: () -> Void
-    
+    let onTrackChange: ((SoundCloudTrack) -> Void)?
+
     @StateObject private var service = SoundCloudService.shared
     @StateObject private var bookmarkManager = BookmarkManager.shared
     @State private var player: AVPlayer?
@@ -27,9 +28,25 @@ struct SoundCloudPlayerView: View {
     @State private var longPressedBookmarkId: UUID?
     @State private var stateCheckTimer: Timer?
     @State private var hideBookmarkControlsOnRestore = false
+    @State private var isTrackFavorited = false
+    @State private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     private var trackIdentifier: String {
         "soundcloud_\(track.id)"
+    }
+
+    private var currentTrackIndex: Int? {
+        allTracks.firstIndex(where: { $0.id == track.id })
+    }
+
+    private var hasPreviousTrack: Bool {
+        guard let index = currentTrackIndex else { return false }
+        return index > 0
+    }
+
+    private var hasNextTrack: Bool {
+        guard let index = currentTrackIndex else { return false }
+        return index < allTracks.count - 1
     }
     
     // Helper to detect landscape orientation
@@ -76,7 +93,7 @@ struct SoundCloudPlayerView: View {
                                 Image(uiImage: artwork)
                                     .resizable()
                                     .aspectRatio(contentMode: .fill)
-                                    .frame(width: 180, height: 180)
+                                    .frame(width: 140, height: 140)
                                     .cornerRadius(12)
                                     .shadow(color: .black.opacity(0.3), radius: 10, x: 0, y: 5)
                             } else {
@@ -91,7 +108,7 @@ struct SoundCloudPlayerView: View {
                                             endPoint: .bottomTrailing
                                         )
                                     )
-                                    .frame(width: 180, height: 180)
+                                    .frame(width: 140, height: 140)
                             }
 
                             // Track info - compact
@@ -209,6 +226,9 @@ struct SoundCloudPlayerView: View {
                                 onPlayPause: {
                                     togglePlayPause()
                                 },
+                                onSkipBackward: { minutes in
+                                    skipBackward(minutes: minutes)
+                                },
                                 onSkipForward: { minutes in
                                     skipForward(minutes: minutes)
                                 }
@@ -228,7 +248,7 @@ struct SoundCloudPlayerView: View {
                         Image(uiImage: artwork)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
-                            .frame(width: 240, height: 240)
+                            .frame(width: 200, height: 200)
                             .cornerRadius(12)
                             .shadow(color: .black.opacity(0.3), radius: 10, x: 0, y: 5)
                     } else {
@@ -243,7 +263,7 @@ struct SoundCloudPlayerView: View {
                                     endPoint: .bottomTrailing
                                 )
                             )
-                            .frame(width: 240, height: 240)
+                            .frame(width: 200, height: 200)
                     }
 
                     // Track info - constrained width
@@ -356,6 +376,9 @@ struct SoundCloudPlayerView: View {
                         onPlayPause: {
                             togglePlayPause()
                         },
+                        onSkipBackward: { minutes in
+                            skipBackward(minutes: minutes)
+                        },
                         onSkipForward: { minutes in
                             skipForward(minutes: minutes)
                         }
@@ -435,7 +458,12 @@ struct SoundCloudPlayerView: View {
             updateBookmarkState()
 
             // Save playback state for restoration after app termination
-            PlaybackStateManager.shared.saveSoundCloudPlayback(track: track, position: newValue)
+            // Only save if actively playing - don't save paused state
+            PlaybackStateManager.shared.saveSoundCloudPlayback(
+                track: track,
+                position: newValue,
+                isPlaying: isPlaying
+            )
 
             // Auto-save progress every 10 seconds
             if Int(newValue) % 10 == 0 && Int(newValue) != Int(oldValue) {
@@ -446,6 +474,22 @@ struct SoundCloudPlayerView: View {
             // Save playback state immediately when going to background
             PlaybackStateManager.shared.saveImmediately()
             print("💾 Saved SoundCloud playback state on background")
+            // Start background task to keep audio playing
+            if isPlaying {
+                backgroundTask = UIApplication.shared.beginBackgroundTask {
+                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                    backgroundTask = .invalid
+                }
+                print("SoundCloud: Started background task for audio playback")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            // End background task when returning to foreground
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+                print("SoundCloud: Ended background task")
+            }
         }
     }
     
@@ -495,46 +539,78 @@ struct SoundCloudPlayerView: View {
     }
     
     private func setupRemoteControls() {
+        // Ensure audio session is active for background playback
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            print("SoundCloud: Audio session activated for background playback")
+        } catch {
+            print("SoundCloud: Failed to activate audio session: \(error)")
+        }
+
         let commandCenter = MPRemoteCommandCenter.shared()
-        
+
+        // Remove any existing targets first
+        commandCenter.playCommand.removeTarget(nil)
+        commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.togglePlayPauseCommand.removeTarget(nil)
+        commandCenter.skipForwardCommand.removeTarget(nil)
+        commandCenter.skipBackwardCommand.removeTarget(nil)
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
+
         commandCenter.playCommand.isEnabled = true
         commandCenter.pauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.isEnabled = true
         commandCenter.skipForwardCommand.isEnabled = true
         commandCenter.skipBackwardCommand.isEnabled = true
-        
-        commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 900)]
-        commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 900)]
-        
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.isEnabled = true
+
+        commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 300), NSNumber(value: 900)]  // 5 and 15 minutes
+        commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 300), NSNumber(value: 900)]  // 5 and 15 minutes
+
         commandCenter.playCommand.addTarget { _ in
-            // Note: Actual playback controlled by SoundCloud widget
-            self.isPlaying = true
-            self.updateNowPlayingInfo()
+            self.togglePlayPause()
             return .success
         }
 
         commandCenter.pauseCommand.addTarget { _ in
-            // Note: Actual playback controlled by SoundCloud widget
-            self.isPlaying = false
-            self.updateNowPlayingInfo()
+            self.togglePlayPause()
             return .success
         }
-        
+
+        commandCenter.togglePlayPauseCommand.addTarget { _ in
+            self.togglePlayPause()
+            return .success
+        }
+
         commandCenter.skipForwardCommand.addTarget { _ in
             self.skipForward(minutes: 15)
             return .success
         }
-        
+
         commandCenter.skipBackwardCommand.addTarget { _ in
             self.skipBackward(minutes: 15)
             return .success
         }
-        
+
+        // Next/Previous buttons skip 5 minutes (for car, AirPods, remote)
+        commandCenter.nextTrackCommand.addTarget { _ in
+            self.skipForward(minutes: 5)
+            return .success
+        }
+
+        commandCenter.previousTrackCommand.addTarget { _ in
+            self.skipBackward(minutes: 5)
+            return .success
+        }
+
         updateNowPlayingInfo()
     }
     
     private func updateNowPlayingInfo() {
         var nowPlayingInfo = [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyTitle] = track.title
+        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue - \(track.title)"
         nowPlayingInfo[MPMediaItemPropertyArtist] = track.user?.username ?? "Unknown Artist"
         nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
@@ -590,6 +666,27 @@ struct SoundCloudPlayerView: View {
         seekWidgetTo(newTime)
     }
 
+    // MARK: - Track Navigation
+
+    private func navigateToPreviousTrack() {
+        guard let index = currentTrackIndex, index > 0 else { return }
+        let previousTrack = allTracks[index - 1]
+        stopPlayer()
+        onTrackChange?(previousTrack)
+    }
+
+    private func navigateToNextTrack() {
+        guard let index = currentTrackIndex, index < allTracks.count - 1 else { return }
+        let nextTrack = allTracks[index + 1]
+        stopPlayer()
+        onTrackChange?(nextTrack)
+    }
+
+    private func toggleTrackFavorite() {
+        isTrackFavorited.toggle()
+        // TODO: Persist favorite state if needed
+    }
+
     private func seekWidgetTo(_ timeInSeconds: Double) {
         // Seek the SoundCloud widget using JavaScript
         let timeInMilliseconds = Int(timeInSeconds * 1000)
@@ -607,16 +704,25 @@ struct SoundCloudPlayerView: View {
     private func stopPlayer() {
         player?.pause()
         player = nil
-        
+
         let commandCenter = MPRemoteCommandCenter.shared()
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.skipForwardCommand.removeTarget(nil)
         commandCenter.skipBackwardCommand.removeTarget(nil)
-        
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
+
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+
+        // End background task if running
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
     }
-    
+
     // MARK: - Bookmarks
     
     private func updateBookmarkState() {
@@ -662,15 +768,17 @@ struct SoundCloudPlayerView: View {
     }
 
     private func formatTimestamp(_ timestamp: TimeInterval) -> String {
-        let totalSeconds = Int(timestamp)
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let seconds = totalSeconds % 60
+        // Round to nearest minute
+        let totalMinutes = Int((timestamp + 30) / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
 
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        if hours > 0 && minutes > 0 {
+            return "\(hours)h \(minutes)m"
+        } else if hours > 0 {
+            return "\(hours)h"
         } else {
-            return String(format: "%d:%02d", minutes, seconds)
+            return "\(max(1, minutes))m"
         }
     }
 }
@@ -696,6 +804,7 @@ struct SoundCloudWidgetView: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        configuration.allowsAirPlayForMediaPlayback = true
 
         // Add message handlers to receive updates from JavaScript
         let contentController = WKUserContentController()

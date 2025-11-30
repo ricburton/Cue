@@ -32,16 +32,16 @@ struct CueApp: App {
     private func configureAudioSession() {
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            // Use .playback for background playback support
-            // Remove .mixWithOthers to ensure background playback works correctly
-            // .duckOthers will lower other audio when we're playing
+            // Use .playback category for background audio and lock screen controls
+            // NOTE: Do NOT use .mixWithOthers - it prevents becoming the "now playing" app
+            // and lock screen controls won't appear
             try audioSession.setCategory(
                 .playback,
-                mode: .moviePlayback,
-                options: [.duckOthers, .allowAirPlay, .allowBluetooth, .allowBluetoothA2DP]
+                mode: .default,
+                options: [.allowAirPlay, .allowBluetoothA2DP]
             )
             try audioSession.setActive(true, options: [])
-            print("✅ Audio session configured for background playback: .playback + .duckOthers")
+            print("✅ Audio session configured: .playback for background audio with lock screen controls")
         } catch {
             print("❌ Failed to configure audio session: \(error)")
         }

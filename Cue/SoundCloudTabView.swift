@@ -90,11 +90,34 @@ struct SoundCloudTabView: View {
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
-                        Button("Try Again") {
-                            self.errorMessage = nil
-                            loadTracks()
+
+                        // Show appropriate button based on error type
+                        if errorMessage.contains("authenticated") || errorMessage.contains("Unauthorized") {
+                            Button(action: {
+                                self.errorMessage = nil
+                                service.logout() // Clear bad token
+                                showAuthView = true
+                            }) {
+                                HStack {
+                                    Image(systemName: "link")
+                                    Text("Reconnect Account")
+                                }
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .fill(Color.orange)
+                                )
+                            }
+                        } else {
+                            Button("Try Again") {
+                                self.errorMessage = nil
+                                loadTracks()
+                            }
+                            .padding()
                         }
-                        .padding()
                     }
                 } else if tracks.isEmpty {
                     VStack(spacing: 20) {
@@ -155,9 +178,19 @@ struct SoundCloudTabView: View {
                 SoundCloudAuthView()
             }
             .fullScreenCover(item: $selectedTrack) { track in
-                SoundCloudPlayerView(track: track, allTracks: tracks) {
-                    selectedTrack = nil
-                }
+                SoundCloudPlayerView(
+                    track: track,
+                    allTracks: tracks,
+                    onDismiss: {
+                        selectedTrack = nil
+                        // Clear playback state - user manually dismissed
+                        PlaybackStateManager.shared.clearState()
+                        print("🗑️ Cleared SoundCloud playback state on user dismiss")
+                    },
+                    onTrackChange: { newTrack in
+                        selectedTrack = newTrack
+                    }
+                )
             }
             .task(id: service.isAuthenticated) {
                 // Use task modifier - more reliable than onChange/onAppear combo
@@ -229,6 +262,7 @@ struct SoundCloudTabView: View {
         print("🔄 SoundCloud: Current tracks count: \(tracks.count)")
         print("🔄 SoundCloud: isLoading: \(isLoading)")
         print("🔄 SoundCloud: isAuthenticated: \(service.isAuthenticated)")
+        print("🔄 SoundCloud: Token present: \(service.accessToken != nil)")
 
         // Cancel any existing load task
         loadTask?.cancel()
@@ -238,6 +272,17 @@ struct SoundCloudTabView: View {
         errorMessage = nil
 
         loadTask = Task {
+            // First validate the token
+            let tokenValid = await service.validateToken()
+            if !tokenValid {
+                print("❌ SoundCloud: Token validation failed")
+                await MainActor.run {
+                    self.isLoading = false
+                    self.errorMessage = "Session expired. Please reconnect your account."
+                }
+                return
+            }
+
             do {
                 let fetchedTracks = try await service.fetchAllTracks()
                 print("✅ SoundCloud: Successfully fetched \(fetchedTracks.count) tracks")
@@ -268,6 +313,7 @@ struct SoundCloudTabView: View {
 
                 // Load artwork for tracks
                 for track in fetchedTracks {
+                    if Task.isCancelled { break }
                     if let artwork = await service.fetchArtwork(for: track) {
                         await MainActor.run {
                             trackArtwork[track.id] = artwork

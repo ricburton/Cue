@@ -183,23 +183,24 @@ class VideoPlayerViewModel: ObservableObject {
                 }
             }
 
-            // STEP 1.75: Pre-generate scrubber thumbnails in background
-            // These are smaller and faster than preview videos, so do them first
-            Task.detached(priority: .utility) {
-                await ScrubberThumbnailCache.shared.preGenerateThumbnails(for: identifiers)
-            }
+            // Thumbnails are now generated on-demand when displayed
 
             // STEP 2: Generate previews in background with heavy throttling
             // Only generate one preview at a time to avoid overwhelming the system
-            Task.detached(priority: .background) {
+            Task(priority: .background) {
                 for identifier in identifiers {
-                    // Check if preview already exists
-                    if !VideoPreviewCache.shared.hasPreview(for: identifier) {
+                    // Check if preview already exists (access on main actor)
+                    let hasPreview = await MainActor.run {
+                        VideoPreviewCache.shared.hasPreview(for: identifier)
+                    }
+                    if !hasPreview {
                         // Generate preview in background, but wait for each to complete
                         // This prevents overwhelming the system during initial load
                         await withCheckedContinuation { continuation in
-                            VideoPreviewCache.shared.generatePreview(for: identifier) { _ in
-                                continuation.resume()
+                            Task { @MainActor in
+                                VideoPreviewCache.shared.generatePreview(for: identifier) { _ in
+                                    continuation.resume()
+                                }
                             }
                         }
                         // Small delay between previews to further reduce system load
@@ -253,19 +254,17 @@ class VideoPlayerViewModel: ObservableObject {
                 // saveVideos() is called automatically via didSet
             }
 
-            // Generate scrubber thumbnails for new videos (higher priority)
-            let newIdentifiers = loadedVideos.map { $0.assetIdentifier ?? $0.id }
-            Task.detached(priority: .utility) {
-                await ScrubberThumbnailCache.shared.preGenerateThumbnails(for: newIdentifiers)
-            }
+            // Thumbnails are now generated on-demand when displayed
 
             // Generate previews for new videos in background (non-blocking)
             for video in loadedVideos {
                 let assetIdentifier = video.assetIdentifier ?? video.id
                 // Generate preview in background - don't wait for it
-                Task.detached(priority: .background) {
-                    VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { _ in
-                        // Preview generated, will be used next time thumbnail loads
+                Task(priority: .background) {
+                    await MainActor.run {
+                        VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { _ in
+                            // Preview generated, will be used next time thumbnail loads
+                        }
                     }
                 }
             }
@@ -293,7 +292,7 @@ class VideoPlayerViewModel: ObservableObject {
             ) { avAsset, _, info in
                 // Check if there's an error in the info dictionary
                 if let info = info {
-                    if let error = info[PHImageErrorKey] as? Error {
+                    if info[PHImageErrorKey] is Error {
                         // Error occurred (could be iCloud access issue)
                         hasError = true
                     } else if let cancelled = info[PHImageCancelledKey] as? Bool, cancelled {

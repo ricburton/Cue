@@ -168,15 +168,17 @@ class BookmarkManager: ObservableObject {
     // MARK: - Helper
 
     private func formatTimestamp(_ timestamp: TimeInterval) -> String {
-        let totalSeconds = Int(timestamp)
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let seconds = totalSeconds % 60
+        // Round to nearest minute
+        let totalMinutes = Int((timestamp + 30) / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
 
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        if hours > 0 && minutes > 0 {
+            return "\(hours)h \(minutes)m"
+        } else if hours > 0 {
+            return "\(hours)h"
         } else {
-            return String(format: "%d:%02d", minutes, seconds)
+            return "\(max(1, minutes))m"
         }
     }
 }

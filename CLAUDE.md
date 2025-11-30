@@ -27,6 +27,23 @@ xcodebuild -project Cue.xcodeproj -scheme Cue -configuration Debug build
 xcodebuild -project Cue.xcodeproj -scheme Cue -destination 'platform=iOS Simulator,name=iPhone 15' clean build
 ```
 
+**Build and install on physical iPhone:**
+```bash
+# Step 1: Build for device (Debug configuration)
+xcodebuild -project Cue.xcodeproj -scheme Cue -configuration Debug -destination 'generic/platform=iOS' build
+
+# Step 2: Find the built .app path
+# Usually at: ~/Library/Developer/Xcode/DerivedData/Cue-*/Build/Products/Debug-iphoneos/Cue.app
+
+# Step 3: Get device ID (if needed)
+xcrun devicectl list devices
+
+# Step 4: Install to device
+xcrun devicectl device install app --device <DEVICE_ID> /path/to/Cue.app
+```
+
+**IMPORTANT**: `xcodebuild` only builds the app - it does NOT install it. You must use `xcrun devicectl device install app` to push the build to a physical iPhone.
+
 ## Essential Rules for iOS Development
 
 **CRITICAL**: Follow these rules when working with this iOS project to avoid common pitfalls:

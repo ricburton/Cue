@@ -144,6 +144,7 @@ struct AudioScrubberView: View {
                                         let newValue = max(0, min(1, Double(value.location.x / geometry.size.width)))
                                         currentTime = newValue * duration
                                         onSeek(currentTime)
+                                        isDragging = false  // Reset so time observer can update again
                                     }
                             )
                     }

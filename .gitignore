@@ -1,0 +1,32 @@
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdata/
+
+# Secrets - NEVER commit these
+Cue/Secrets.plist
+Secrets.plist
+
+# CocoaPods
+Pods/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# macOS
+.DS_Store
+
+# User-specific files
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.pbxuser
+!default.pbxuser
+
+# Temporary files
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
