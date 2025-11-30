@@ -23,20 +23,18 @@ struct SynchronizedScrubbersView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            // Bookmark scrubber (larger) - only show if bookmarks exist
-            if !bookmarks.isEmpty {
-                BookmarkScrubberView(
-                    assetIdentifier: assetIdentifier,
-                    duration: duration,
-                    currentTime: $currentTime,
-                    bookmarks: bookmarks,
-                    scrollOffset: $bookmarkScrollOffset,
-                    isUserScrolling: $isUserScrollingBookmarks,
-                    onThumbnailTap: onThumbnailTap,
-                    onDeleteBookmark: onDeleteBookmark
-                )
-                .padding(.horizontal, 12)
-            }
+            // Bookmark scrubber (larger) - always visible to prevent UI jump
+            BookmarkScrubberView(
+                assetIdentifier: assetIdentifier,
+                duration: duration,
+                currentTime: $currentTime,
+                bookmarks: bookmarks,
+                scrollOffset: $bookmarkScrollOffset,
+                isUserScrolling: $isUserScrollingBookmarks,
+                onThumbnailTap: onThumbnailTap,
+                onDeleteBookmark: onDeleteBookmark
+            )
+            .padding(.horizontal, 12)
 
             // Interval scrubber (smaller, always visible for videos >= 15 minutes)
             if duration >= 900 {

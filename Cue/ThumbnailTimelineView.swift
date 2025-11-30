@@ -71,7 +71,7 @@ struct ThumbnailTimelineView: View {
                 scrollViewProxy = proxy
                 loadThumbnails()
             }
-            .onChange(of: currentTime) { _ in
+            .onChange(of: currentTime) { _, _ in
                 // Only auto-scroll if user isn't manually scrolling
                 if !userIsScrolling {
                     scrollToCurrentThumbnail()
@@ -182,18 +182,17 @@ struct ThumbnailView: View {
     }
     
     private func formatTimestamp(_ timestamp: TimeInterval) -> String {
-        let totalMinutes = Int(timestamp) / 60
+        // Round to nearest minute
+        let totalMinutes = Int((timestamp + 30) / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
 
-        if totalMinutes < 60 {
-            return "\(totalMinutes)m"
+        if hours > 0 && minutes > 0 {
+            return "\(hours)h \(minutes)m"
+        } else if hours > 0 {
+            return "\(hours)h"
         } else {
-            let hours = totalMinutes / 60
-            let remainingMinutes = totalMinutes % 60
-            if remainingMinutes == 0 {
-                return "\(hours)h"
-            } else {
-                return "\(hours)h \(remainingMinutes)m"
-            }
+            return "\(max(1, minutes))m"
         }
     }
 }
@@ -285,15 +284,17 @@ struct BookmarkThumbnailView: View {
     }
 
     private func formatBookmarkTimestamp(_ timestamp: TimeInterval) -> String {
-        let totalSeconds = Int(timestamp)
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let seconds = totalSeconds % 60
+        // Round to nearest minute
+        let totalMinutes = Int((timestamp + 30) / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
 
-        if hours > 0 {
-            return String(format: "%dh %02dm", hours, minutes)
+        if hours > 0 && minutes > 0 {
+            return "\(hours)h \(minutes)m"
+        } else if hours > 0 {
+            return "\(hours)h"
         } else {
-            return String(format: "%d:%02d", minutes, seconds)
+            return "\(max(1, minutes))m"
         }
     }
 }

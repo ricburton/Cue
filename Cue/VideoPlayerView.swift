@@ -139,6 +139,9 @@ struct VideoPlayerView: View {
                             self.isDismissing = false
                             // Show plus button immediately when dismissed
                             self.showPlusButton = true
+                            // Clear playback state - user manually dismissed
+                            PlaybackStateManager.shared.clearState()
+                            print("🗑️ Cleared playback state on user dismiss")
                         },
                         onVideoEnd: { currentVideo in
                             // Find current video index
@@ -192,6 +195,9 @@ struct VideoPlayerView: View {
             self.selectedVideo = video
             self.shouldRestorePlayback = false
 
+            // Hide plus button during auto-restore
+            self.showPlusButton = false
+
             // The VideoPlayerExpandedView will seek to the position when it appears
         }
     }
@@ -205,8 +211,10 @@ struct VideoThumbnailView: View {
     let height: CGFloat
     let onTap: () -> Void
     @State private var shouldLoadVideoPreview = false
-    @State private var hasStartedPreview = false
-    
+    @State private var previewURL: URL?
+    @State private var isPlayingPreview = false
+    @State private var previewPlayer: AVPlayer?
+
     var body: some View {
         Button(action: onTap) {
             ZStack {
@@ -223,19 +231,16 @@ struct VideoThumbnailView: View {
                         .fill(Color.gray.opacity(0.3))
                         .frame(width: width, height: height)
                 }
-                
-                // Overlay video preview on top when ready (if assetIdentifier is available)
-                // Only load video preview when item appears on screen (lazy loading)
-                if shouldLoadVideoPreview, let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) {
-                    VideoPlayerThumbnailView(
-                        assetIdentifier: assetIdentifier,
-                        size: CGSize(width: width, height: height)
-                    )
-                    .allowsHitTesting(false)
-                    .frame(width: width, height: height)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                // Playing video preview overlay
+                if isPlayingPreview, let player = previewPlayer {
+                    VideoPreviewPlayerView(player: player)
+                        .frame(width: width, height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
                 }
-                
+
                 // Duration overlay in bottom right
                 VStack {
                     Spacer()
@@ -255,25 +260,114 @@ struct VideoThumbnailView: View {
             .frame(width: width, height: height)
             .contentShape(Rectangle())
             .onAppear {
-                // Load video preview once and keep it alive to avoid reloads when switching tabs
-                guard !hasStartedPreview else { return }
-                hasStartedPreview = true
                 shouldLoadVideoPreview = true
+                loadAndPlayPreview()
+            }
+            .onDisappear {
+                shouldLoadVideoPreview = false
+                stopPreview()
             }
         }
         .buttonStyle(PlainButtonStyle())
     }
-    
+
+    private func loadAndPlayPreview() {
+        guard let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) else {
+            return
+        }
+
+        // Check if preview already exists
+        if let url = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier) {
+            startPlaying(url: url)
+        } else {
+            // Generate preview in background
+            VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { url in
+                if let url = url, shouldLoadVideoPreview {
+                    startPlaying(url: url)
+                }
+            }
+        }
+    }
+
+    private func startPlaying(url: URL) {
+        let player = AVPlayer(url: url)
+        player.isMuted = true
+        player.actionAtItemEnd = .none
+
+        // Loop the preview
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: player.currentItem,
+            queue: .main
+        ) { _ in
+            player.seek(to: .zero)
+            player.play()
+        }
+
+        self.previewPlayer = player
+        self.previewURL = url
+
+        withAnimation(.easeIn(duration: 0.3)) {
+            self.isPlayingPreview = true
+        }
+
+        player.play()
+    }
+
+    private func stopPreview() {
+        previewPlayer?.pause()
+        previewPlayer = nil
+        isPlayingPreview = false
+    }
+
     private func formatDuration(_ duration: TimeInterval) -> String {
         // Round to nearest minute
         let roundedMinutes = Int(round(duration / 60.0))
         let hours = roundedMinutes / 60
         let minutes = roundedMinutes % 60
-        
+
         if hours > 0 {
             return String(format: "%dh %dm", hours, minutes)
         } else {
             return String(format: "%dm", minutes)
+        }
+    }
+}
+
+// Video preview player view for thumbnail playback
+struct VideoPreviewPlayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PreviewPlayerUIView {
+        let view = PreviewPlayerUIView()
+        view.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewPlayerUIView, context: Context) {
+        uiView.player = player
+    }
+
+    class PreviewPlayerUIView: UIView {
+        private var playerLayer: AVPlayerLayer?
+
+        var player: AVPlayer? {
+            didSet {
+                guard let newPlayer = player else { return }
+                if playerLayer == nil {
+                    let layer = AVPlayerLayer(player: newPlayer)
+                    layer.videoGravity = .resizeAspectFill
+                    self.layer.addSublayer(layer)
+                    playerLayer = layer
+                } else {
+                    playerLayer?.player = newPlayer
+                }
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            playerLayer?.frame = bounds
         }
     }
 }
@@ -298,21 +392,20 @@ struct CustomVideoPlayerView: UIViewRepresentable {
         var maskLayer: CAShapeLayer?
         var player: AVPlayer? {
             didSet {
-                if let player = player {
-                    if playerLayer == nil {
-                        let layer = AVPlayerLayer(player: player)
-                        layer.videoGravity = .resizeAspect
-                        self.layer.addSublayer(layer)
-                        playerLayer = layer
-                        
-                        // Create mask layer for rounded corners
-                        let mask = CAShapeLayer()
-                        mask.fillRule = .evenOdd
-                        layer.mask = mask
-                        maskLayer = mask
-                    } else {
-                        playerLayer?.player = player
-                    }
+                guard let newPlayer = player else { return }
+                if playerLayer == nil {
+                    let layer = AVPlayerLayer(player: newPlayer)
+                    layer.videoGravity = .resizeAspect
+                    self.layer.addSublayer(layer)
+                    playerLayer = layer
+
+                    // Create mask layer for rounded corners
+                    let mask = CAShapeLayer()
+                    mask.fillRule = .evenOdd
+                    layer.mask = mask
+                    maskLayer = mask
+                } else {
+                    playerLayer?.player = newPlayer
                 }
             }
         }
@@ -354,24 +447,23 @@ struct BlurredBackgroundVideoView: UIViewRepresentable {
         var blurEffectView: UIVisualEffectView?
         var player: AVPlayer? {
             didSet {
-                if let player = player {
-                    if playerLayer == nil {
-                        // Create player layer
-                        let layer = AVPlayerLayer(player: player)
-                        layer.videoGravity = .resizeAspectFill // Zoom in effect
-                        self.layer.addSublayer(layer)
-                        playerLayer = layer
-                        
-                        // Create blur effect
-                        let blurEffect = UIBlurEffect(style: .dark)
-                        let blurView = UIVisualEffectView(effect: blurEffect)
-                        blurView.frame = bounds
-                        blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                        addSubview(blurView)
-                        blurEffectView = blurView
-                    } else {
-                        playerLayer?.player = player
-                    }
+                guard let newPlayer = player else { return }
+                if playerLayer == nil {
+                    // Create player layer
+                    let layer = AVPlayerLayer(player: newPlayer)
+                    layer.videoGravity = .resizeAspectFill // Zoom in effect
+                    self.layer.addSublayer(layer)
+                    playerLayer = layer
+
+                    // Create blur effect
+                    let blurEffect = UIBlurEffect(style: .dark)
+                    let blurView = UIVisualEffectView(effect: blurEffect)
+                    blurView.frame = bounds
+                    blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                    addSubview(blurView)
+                    blurEffectView = blurView
+                } else {
+                    playerLayer?.player = newPlayer
                 }
             }
         }
@@ -452,25 +544,25 @@ struct VideoPlayerExpandedView: View {
         GeometryReader { screenGeometry in
             ZStack {
                 // Blurred background
-                if let player = player {
-                    BlurredBackgroundVideoView(player: player)
+                if let bgPlayer = player {
+                    BlurredBackgroundVideoView(player: bgPlayer)
                         .ignoresSafeArea()
                 } else {
                     // Fallback blur background
                     Color.black
                         .ignoresSafeArea()
                 }
-                
+
                 // Video player and controls - conditional layout based on orientation
                 if isLandscape(geometry: screenGeometry) {
                     // LANDSCAPE LAYOUT: HStack with video on left, controls on right
                     HStack(spacing: 0) {
                         // Left side: Video player (70% width)
                         ZStack {
-                            if let player = player {
-                                CustomVideoPlayerView(player: player)
+                            if let videoPlayer = player {
+                                CustomVideoPlayerView(player: videoPlayer)
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .ignoresSafeArea()
+                                    .padding(.top, 8)  // Ensure video doesn't hit dynamic island
                             } else if let error = loadingError {
                                 VStack(spacing: 16) {
                                     Image(systemName: "exclamationmark.triangle")
@@ -541,142 +633,20 @@ struct VideoPlayerExpandedView: View {
 
                             Spacer()
 
-                            // Controls: Play/Pause and Skip buttons
-                            VStack(spacing: 12) {
-                                // Play/Pause button
-                                Button(action: {
+                            // Playback controls
+                            AudioPlayerControls(
+                                isPlaying: isPlaying,
+                                onPlayPause: {
                                     togglePlayPause()
-                                }) {
-                                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                        .font(.system(size: 24, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .frame(width: 56, height: 56)
-                                        .background(
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                    .fill(.ultraThinMaterial)
-
-                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                    .stroke(
-                                                        LinearGradient(
-                                                            gradient: Gradient(colors: [
-                                                                Color.white.opacity(0.3),
-                                                                Color.white.opacity(0.1)
-                                                            ]),
-                                                            startPoint: .topLeading,
-                                                            endPoint: .bottomTrailing
-                                                        ),
-                                                        lineWidth: 1
-                                                    )
-                                            }
-                                        )
+                                },
+                                onSkipBackward: { minutes in
+                                    skipBackward(minutes: minutes)
+                                },
+                                onSkipForward: { minutes in
+                                    skipForward(minutes: minutes)
                                 }
-
-                                // Skip buttons in vertical stack
-                                VStack(spacing: 8) {
-                                    // 1m button
-                                    Button(action: {
-                                        skipForward(minutes: 1)
-                                    }) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "forward.fill")
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundColor(.white)
-                                            Text("1m")
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundColor(.white)
-                                        }
-                                        .frame(width: 56, height: 44)
-                                        .background(
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .fill(.ultraThinMaterial)
-
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .stroke(
-                                                        LinearGradient(
-                                                            gradient: Gradient(colors: [
-                                                                Color.white.opacity(0.3),
-                                                                Color.white.opacity(0.1)
-                                                            ]),
-                                                            startPoint: .topLeading,
-                                                            endPoint: .bottomTrailing
-                                                        ),
-                                                        lineWidth: 1
-                                                    )
-                                            }
-                                        )
-                                    }
-
-                                    // 15m button
-                                    Button(action: {
-                                        skipForward(minutes: 15)
-                                    }) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "forward.fill")
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundColor(.white)
-                                            Text("15m")
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundColor(.white)
-                                        }
-                                        .frame(width: 56, height: 44)
-                                        .background(
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .fill(.ultraThinMaterial)
-
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .stroke(
-                                                        LinearGradient(
-                                                            gradient: Gradient(colors: [
-                                                                Color.white.opacity(0.3),
-                                                                Color.white.opacity(0.1)
-                                                            ]),
-                                                            startPoint: .topLeading,
-                                                            endPoint: .bottomTrailing
-                                                        ),
-                                                        lineWidth: 1
-                                                    )
-                                            }
-                                        )
-                                    }
-
-                                    // 30m button
-                                    Button(action: {
-                                        skipForward(minutes: 30)
-                                    }) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "forward.fill")
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundColor(.white)
-                                            Text("30m")
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundColor(.white)
-                                        }
-                                        .frame(width: 56, height: 44)
-                                        .background(
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .fill(.ultraThinMaterial)
-
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .stroke(
-                                                        LinearGradient(
-                                                            gradient: Gradient(colors: [
-                                                                Color.white.opacity(0.3),
-                                                                Color.white.opacity(0.1)
-                                                            ]),
-                                                            startPoint: .topLeading,
-                                                            endPoint: .bottomTrailing
-                                                        ),
-                                                        lineWidth: 1
-                                                    )
-                                            }
-                                        )
-                                    }
-                                }
-                            }
+                            )
+                            .padding(.horizontal, 12)
                             .padding(.bottom, 20)
                         }
                         .frame(width: screenGeometry.size.width * 0.30)
@@ -687,10 +657,10 @@ struct VideoPlayerExpandedView: View {
                     VStack(spacing: 0) {
                         // Video player container
                         ZStack {
-                            if let player = player {
-                                CustomVideoPlayerView(player: player)
+                            if let videoPlayer = player {
+                                CustomVideoPlayerView(player: videoPlayer)
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .ignoresSafeArea()
+                                    .padding(.top, 8)  // Ensure video doesn't hit dynamic island
                             } else if let error = loadingError {
                                 VStack(spacing: 16) {
                                     Image(systemName: "exclamationmark.triangle")
@@ -829,139 +799,20 @@ struct VideoPlayerExpandedView: View {
                             }
                         )
 
-                        // Controls: Play/Pause and Skip buttons
-                        HStack(spacing: 20) {
-                            // Play/Pause button
-                            Button(action: {
+                        // Playback controls
+                        AudioPlayerControls(
+                            isPlaying: isPlaying,
+                            onPlayPause: {
                                 togglePlayPause()
-                            }) {
-                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 32, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 64, height: 64)
-                                    .background(
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                                .fill(.ultraThinMaterial)
-                                            
-                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                                .stroke(
-                                                    LinearGradient(
-                                                        gradient: Gradient(colors: [
-                                                            Color.white.opacity(0.3),
-                                                            Color.white.opacity(0.1)
-                                                        ]),
-                                                        startPoint: .topLeading,
-                                                        endPoint: .bottomTrailing
-                                                    ),
-                                                    lineWidth: 1
-                                                )
-                                        }
-                                    )
+                            },
+                            onSkipBackward: { minutes in
+                                skipBackward(minutes: minutes)
+                            },
+                            onSkipForward: { minutes in
+                                skipForward(minutes: minutes)
                             }
-                            
-                            // 1m button
-                            Button(action: {
-                                skipForward(minutes: 1)
-                            }) {
-                                VStack(spacing: 4) {
-                                    Image(systemName: "forward.fill")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.white)
-                                    Text("1m")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundColor(.white)
-                                }
-                                .frame(width: 64, height: 64)
-                                .background(
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .fill(.ultraThinMaterial)
-                                        
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .stroke(
-                                                LinearGradient(
-                                                    gradient: Gradient(colors: [
-                                                        Color.white.opacity(0.3),
-                                                        Color.white.opacity(0.1)
-                                                    ]),
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                ),
-                                                lineWidth: 1
-                                            )
-                                    }
-                                )
-                            }
-                            
-                            // 15m button
-                            Button(action: {
-                                skipForward(minutes: 15)
-                            }) {
-                                VStack(spacing: 4) {
-                                    Image(systemName: "forward.fill")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.white)
-                                    Text("15m")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundColor(.white)
-                                }
-                                .frame(width: 64, height: 64)
-                                .background(
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .fill(.ultraThinMaterial)
-                                        
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .stroke(
-                                                LinearGradient(
-                                                    gradient: Gradient(colors: [
-                                                        Color.white.opacity(0.3),
-                                                        Color.white.opacity(0.1)
-                                                    ]),
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                ),
-                                                lineWidth: 1
-                                            )
-                                    }
-                                )
-                            }
-                            
-                            // 30m button
-                            Button(action: {
-                                skipForward(minutes: 30)
-                            }) {
-                                VStack(spacing: 4) {
-                                    Image(systemName: "forward.fill")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.white)
-                                    Text("30m")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundColor(.white)
-                                }
-                                .frame(width: 64, height: 64)
-                                .background(
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .fill(.ultraThinMaterial)
-                                        
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .stroke(
-                                                LinearGradient(
-                                                    gradient: Gradient(colors: [
-                                                        Color.white.opacity(0.3),
-                                                        Color.white.opacity(0.1)
-                                                    ]),
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                ),
-                                                lineWidth: 1
-                                            )
-                                    }
-                                )
-                            }
-                        }
+                        )
+                        .padding(.horizontal, 20)
                         .padding(.top, 20)
                         .padding(.bottom, screenGeometry.size.height * 0.10)
                     }
@@ -1043,7 +894,7 @@ struct VideoPlayerExpandedView: View {
                 handleAudioSessionRouteChange(notification: notification)
             }
         }
-        .onChange(of: currentTime) { _ in
+        .onChange(of: currentTime) { _, _ in
             // Update bookmark state when time changes
             updateBookmarkState()
         }
@@ -1134,12 +985,13 @@ struct VideoPlayerExpandedView: View {
         let commandCenter = MPRemoteCommandCenter.shared()
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.stopCommand.removeTarget(nil)
         commandCenter.skipForwardCommand.removeTarget(nil)
         commandCenter.skipBackwardCommand.removeTarget(nil)
         commandCenter.nextTrackCommand.removeTarget(nil)
         commandCenter.previousTrackCommand.removeTarget(nil)
-        
+
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
 
         self.wasPlayingBeforeBackground = false
@@ -1284,21 +1136,23 @@ struct VideoPlayerExpandedView: View {
         
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.stopCommand.removeTarget(nil)
         commandCenter.skipForwardCommand.removeTarget(nil)
         commandCenter.skipBackwardCommand.removeTarget(nil)
         commandCenter.nextTrackCommand.removeTarget(nil)
         commandCenter.previousTrackCommand.removeTarget(nil)
-        
+
         commandCenter.playCommand.isEnabled = true
         commandCenter.pauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.isEnabled = true
         commandCenter.stopCommand.isEnabled = true
         
         commandCenter.skipForwardCommand.isEnabled = true
         commandCenter.skipBackwardCommand.isEnabled = true
-        commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 900)]
-        commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 900)]
-        
+        commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 300), NSNumber(value: 900)]  // 5 and 15 minutes
+        commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 300), NSNumber(value: 900)]  // 5 and 15 minutes
+
         commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.previousTrackCommand.isEnabled = true
         
@@ -1340,6 +1194,33 @@ struct VideoPlayerExpandedView: View {
             return .success
         }
 
+        commandCenter.togglePlayPauseCommand.addTarget { _ in
+            DispatchQueue.main.async {
+                print("⏯️ Lock screen toggle play/pause command received")
+                if self.isPlaying {
+                    self.userPausedFromLockScreen = true
+                    self.userIntentionallyPaused = true
+                    self.wasPlayingBeforeBackground = false
+                    self.player?.pause()
+                    self.isPlaying = false
+                } else {
+                    self.userPausedFromLockScreen = false
+                    self.userIntentionallyPaused = false
+                    self.wasPlayingBeforeBackground = true
+                    self.isInterrupted = false
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true, options: [])
+                    } catch {
+                        print("Failed to activate audio session: \(error)")
+                    }
+                    self.player?.play()
+                    self.isPlaying = true
+                }
+                self.updateNowPlayingInfo()
+            }
+            return .success
+        }
+
         commandCenter.stopCommand.addTarget { _ in
 
             DispatchQueue.main.async {
@@ -1368,13 +1249,13 @@ struct VideoPlayerExpandedView: View {
         
         commandCenter.nextTrackCommand.addTarget { _ in
             guard let player = self.player else { return .commandFailed }
-            self.skipForward(minutes: 15)
+            self.skipForward(minutes: 5)  // Next button skips 5 minutes
             return .success
         }
-        
+
         commandCenter.previousTrackCommand.addTarget { _ in
             guard let player = self.player else { return .commandFailed }
-            self.skipBackward(minutes: 15)
+            self.skipBackward(minutes: 5)  // Previous button skips 5 minutes
             return .success
         }
     }
@@ -1384,7 +1265,7 @@ struct VideoPlayerExpandedView: View {
         guard playerItem.status == .readyToPlay else { return }
 
         var nowPlayingInfo = [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue"
+        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue - \(video.name)"
 
         let duration = playerItem.duration
         if duration.isValid && !duration.isIndefinite {
@@ -1447,8 +1328,9 @@ struct VideoPlayerExpandedView: View {
     private func startThumbnailUpdateTimer() {
         thumbnailUpdateTimer?.invalidate()
         generateThumbnailFromCurrentTime()
-        
-        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
+
+        // Update artwork every 30 seconds for lock screen display
+        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
             self.generateThumbnailFromCurrentTime()
         }
         
@@ -1748,19 +1630,21 @@ struct VideoPlayerExpandedView: View {
             guard !self.isDragging && !self.isSeeking else { return }
             self.currentTime = time.seconds
 
-            // Save playback state for restoration after app termination
-            if let assetIdentifier = self.video.assetIdentifier {
-                PlaybackStateManager.shared.saveVideoPlayback(
-                    assetIdentifier: assetIdentifier,
-                    position: time.seconds
-                )
-            }
-
             if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
                 self.duration = playerItem.duration.seconds
             }
 
             self.isPlaying = player.rate > 0
+
+            // Save playback state for restoration after app termination
+            // Only save if actively playing - don't save paused state
+            if let assetIdentifier = self.video.assetIdentifier {
+                PlaybackStateManager.shared.saveVideoPlayback(
+                    assetIdentifier: assetIdentifier,
+                    position: time.seconds,
+                    isPlaying: self.isPlaying
+                )
+            }
         }
     }
     
@@ -1891,8 +1775,8 @@ struct VideoPlayerExpandedView: View {
         let currentTime = player.currentTime()
         let currentTimeSeconds = currentTime.seconds
         let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
-        var newTime = CMTimeAdd(currentTime, skipInterval)
-        
+        let newTime = CMTimeAdd(currentTime, skipInterval)
+
         if let playerItem = playerItem {
             let duration = playerItem.duration
             if duration.isValid && !duration.isIndefinite {
@@ -2001,7 +1885,6 @@ struct VideoPlayerExpandedView: View {
             return nil
         }
 
-        var videoURL: URL?
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .automatic
@@ -2073,7 +1956,7 @@ struct VideoPlayerExpandedView: View {
 
                 // Generate thumbnail from the player (this is reasonably fast)
                 let thumbnail: UIImage?
-                if let player = player, let playerItem = playerItem {
+                if let player = player, playerItem != nil {
                     thumbnail = await generateThumbnailFromPlayer(player: player, at: bookmarkTimestamp)
                 } else {
                     // Fall back to cache-based generation
@@ -2185,15 +2068,15 @@ struct VideoPlayerDetailView: View {
         GeometryReader { screenGeometry in
             ZStack {
                 // Blurred background video
-                if let player = player {
-                    BlurredBackgroundVideoView(player: player)
+                if let bgPlayer = player {
+                    BlurredBackgroundVideoView(player: bgPlayer)
                         .ignoresSafeArea()
                 }
-                
+
                 VStack(spacing: 0) {
                     ZStack {
-                        if let player = player {
-                            CustomVideoPlayerView(player: player)
+                        if let videoPlayer = player {
+                            CustomVideoPlayerView(player: videoPlayer)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .ignoresSafeArea()
                         } else {
@@ -2238,7 +2121,7 @@ struct VideoPlayerDetailView: View {
                 // Initialize bookmark state
                 updateBookmarkState()
             }
-            .onChange(of: currentTime) { _ in
+            .onChange(of: currentTime) { _, _ in
                 // Update bookmark state when time changes
                 updateBookmarkState()
             }
@@ -2331,10 +2214,13 @@ struct VideoPlayerDetailView: View {
         let commandCenter = MPRemoteCommandCenter.shared()
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.pauseCommand.removeTarget(nil)
+        commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.stopCommand.removeTarget(nil)
         commandCenter.skipForwardCommand.removeTarget(nil)
         commandCenter.skipBackwardCommand.removeTarget(nil)
-        
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
+
         // Clear now playing info IMMEDIATELY
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         
@@ -2922,8 +2808,8 @@ struct VideoPlayerDetailView: View {
         let currentTime = player.currentTime()
         let currentTimeSeconds = currentTime.seconds
         let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
-        var newTime = CMTimeAdd(currentTime, skipInterval)
-        
+        let newTime = CMTimeAdd(currentTime, skipInterval)
+
         // Get video duration to check if skip would go past the end
         if let playerItem = playerItem {
             let duration = playerItem.duration
@@ -3034,12 +2920,11 @@ struct VideoPlayerDetailView: View {
             return nil
         }
 
-        var videoURL: URL?
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .automatic // Use automatic for faster initial load
-        
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
             PHImageManager.default().requestAVAsset(
                 forVideo: asset,
                 options: options
@@ -3049,19 +2934,16 @@ struct VideoPlayerDetailView: View {
                         print("Error loading video: \(error.localizedDescription)")
                     }
                 }
-                
+
                 if let urlAsset = avAsset as? AVURLAsset {
-                    videoURL = urlAsset.url
                     print("Successfully loaded video URL: \(urlAsset.url)")
+                    continuation.resume(returning: urlAsset.url)
                 } else {
                     print("Failed to get URL from AVAsset")
+                    continuation.resume(returning: nil)
                 }
-                
-                continuation.resume()
             }
         }
-        
-        return videoURL
     }
 
     // MARK: - Bookmark Functions

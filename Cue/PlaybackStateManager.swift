@@ -10,17 +10,35 @@ import Foundation
 enum PlaybackSource: String, Codable {
     case video
     case soundcloud
+    case youtube
+    case audioFile
 }
 
 struct PlaybackState: Codable {
     let source: PlaybackSource
-    let identifier: String // Video asset ID or SoundCloud track ID
+    let identifier: String // Video asset ID, SoundCloud track ID, or YouTube video ID
     let position: Double // Playback position in seconds
     let timestamp: Date // When this state was saved
+    let wasPlaying: Bool // Whether playback was active when saved
 
     // Additional metadata for restoration
     let videoURL: String? // For videos
     let soundcloudTrackData: Data? // Encoded SoundCloudTrack
+    let youtubeVideoData: Data? // Encoded YouTubeVideo
+    let audioFileData: Data? // Encoded AudioFile
+
+    // For backwards compatibility with existing saved states
+    init(source: PlaybackSource, identifier: String, position: Double, timestamp: Date, wasPlaying: Bool, videoURL: String?, soundcloudTrackData: Data?, youtubeVideoData: Data? = nil, audioFileData: Data? = nil) {
+        self.source = source
+        self.identifier = identifier
+        self.position = position
+        self.timestamp = timestamp
+        self.wasPlaying = wasPlaying
+        self.videoURL = videoURL
+        self.soundcloudTrackData = soundcloudTrackData
+        self.youtubeVideoData = youtubeVideoData
+        self.audioFileData = audioFileData
+    }
 }
 
 class PlaybackStateManager {
@@ -39,20 +57,22 @@ class PlaybackStateManager {
 
     // MARK: - Save State
 
-    func saveVideoPlayback(assetIdentifier: String, position: Double, videoURL: String? = nil) {
+    func saveVideoPlayback(assetIdentifier: String, position: Double, isPlaying: Bool, videoURL: String? = nil) {
         let state = PlaybackState(
             source: .video,
             identifier: assetIdentifier,
             position: position,
             timestamp: Date(),
+            wasPlaying: isPlaying,
             videoURL: videoURL,
-            soundcloudTrackData: nil
+            soundcloudTrackData: nil,
+            youtubeVideoData: nil
         )
         pendingState = state
-        print("📍 Pending video state save: \(assetIdentifier) at \(formatTime(position))")
+        print("Pending video state save: \(assetIdentifier) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
-    func saveSoundCloudPlayback(track: SoundCloudTrack, position: Double) {
+    func saveSoundCloudPlayback(track: SoundCloudTrack, position: Double, isPlaying: Bool) {
         // Encode the track for restoration
         let trackData = try? JSONEncoder().encode(track)
 
@@ -61,11 +81,68 @@ class PlaybackStateManager {
             identifier: String(track.id),
             position: position,
             timestamp: Date(),
+            wasPlaying: isPlaying,
             videoURL: nil,
-            soundcloudTrackData: trackData
+            soundcloudTrackData: trackData,
+            youtubeVideoData: nil
         )
         pendingState = state
-        print("📍 Pending SoundCloud state save: \(track.title) at \(formatTime(position))")
+        print("Pending SoundCloud state save: \(track.title) at \(formatTime(position)) - playing: \(isPlaying)")
+    }
+
+    func saveYouTubePlayback(video: YouTubeVideo, position: Double, isPlaying: Bool) {
+        // Encode the video for restoration
+        let videoData = try? JSONEncoder().encode(video)
+
+        let state = PlaybackState(
+            source: .youtube,
+            identifier: video.id,
+            position: position,
+            timestamp: Date(),
+            wasPlaying: isPlaying,
+            videoURL: nil,
+            soundcloudTrackData: nil,
+            youtubeVideoData: videoData
+        )
+        pendingState = state
+        print("Pending YouTube state save: \(video.title) at \(formatTime(position)) - playing: \(isPlaying)")
+    }
+
+    func saveAudioFilePlayback(file: AudioFile, position: Double, isPlaying: Bool) {
+        // Encode the audio file for restoration
+        let fileData = try? JSONEncoder().encode(file)
+
+        let state = PlaybackState(
+            source: .audioFile,
+            identifier: file.id,
+            position: position,
+            timestamp: Date(),
+            wasPlaying: isPlaying,
+            videoURL: nil,
+            soundcloudTrackData: nil,
+            youtubeVideoData: nil,
+            audioFileData: fileData
+        )
+        pendingState = state
+        print("Pending AudioFile state save: \(file.title) at \(formatTime(position)) - playing: \(isPlaying)")
+    }
+
+    func getYouTubeVideo(from state: PlaybackState) -> YouTubeVideo? {
+        guard state.source == .youtube,
+              let videoData = state.youtubeVideoData,
+              let video = try? JSONDecoder().decode(YouTubeVideo.self, from: videoData) else {
+            return nil
+        }
+        return video
+    }
+
+    func getAudioFile(from state: PlaybackState) -> AudioFile? {
+        guard state.source == .audioFile,
+              let fileData = state.audioFileData,
+              let file = try? JSONDecoder().decode(AudioFile.self, from: fileData) else {
+            return nil
+        }
+        return file
     }
 
     func clearState() {
@@ -89,7 +166,14 @@ class PlaybackStateManager {
             return nil
         }
 
-        print("✅ Found recent playback state: \(state.source.rawValue) - \(state.identifier) at \(formatTime(state.position))")
+        // Only restore if it was actively playing when the app was backgrounded/killed
+        // Don't restore if the user manually paused or dismissed
+        guard state.wasPlaying else {
+            print("⏸️ Playback state found but was paused/dismissed, not restoring")
+            return nil
+        }
+
+        print("✅ Found recent playback state: \(state.source.rawValue) - \(state.identifier) at \(formatTime(state.position)) - was playing")
         return state
     }
 

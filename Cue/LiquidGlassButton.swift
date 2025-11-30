@@ -14,6 +14,10 @@ struct LiquidGlassButton: View {
     let size: CGFloat
     let cornerRadius: CGFloat
     let isPrimary: Bool
+    let isCompact: Bool
+    let isFullWidth: Bool
+    let isSquare: Bool
+    let buttonColor: Color?
 
     init(
         action: @escaping () -> Void,
@@ -21,7 +25,11 @@ struct LiquidGlassButton: View {
         text: String? = nil,
         size: CGFloat = 64,
         cornerRadius: CGFloat = 18,
-        isPrimary: Bool = false
+        isPrimary: Bool = false,
+        isCompact: Bool = false,
+        isFullWidth: Bool = false,
+        isSquare: Bool = false,
+        buttonColor: Color? = nil
     ) {
         self.action = action
         self.icon = icon
@@ -29,16 +37,37 @@ struct LiquidGlassButton: View {
         self.size = size
         self.cornerRadius = cornerRadius
         self.isPrimary = isPrimary
+        self.isCompact = isCompact
+        self.isFullWidth = isFullWidth
+        self.isSquare = isSquare
+        self.buttonColor = buttonColor
     }
 
     var body: some View {
         Button(action: action) {
             content
-                .frame(width: size, height: size)
+                .frame(maxWidth: isFullWidth ? .infinity : nil)
+                .frame(width: frameWidth, height: frameHeight)
                 .background(glassBackground)
                 .shadow(color: Color.black.opacity(isPrimary ? 0.25 : 0.2), radius: isPrimary ? 12 : 10, x: 0, y: isPrimary ? 4 : 3)
                 .shadow(color: Color.black.opacity(isPrimary ? 0.1 : 0.08), radius: isPrimary ? 4 : 3, x: 0, y: isPrimary ? 2 : 1)
         }
+    }
+
+    private var frameWidth: CGFloat? {
+        if isFullWidth {
+            return nil // maxWidth will handle this
+        } else if isSquare {
+            return size
+        } else if isCompact {
+            return nil
+        } else {
+            return size
+        }
+    }
+
+    private var frameHeight: CGFloat {
+        size
     }
 
     @ViewBuilder
@@ -74,39 +103,47 @@ struct LiquidGlassButton: View {
         )
     }
 
+    @ViewBuilder
     private var glassBackground: some View {
-        ZStack {
-            // Base glass layer with blur
+        if let color = buttonColor {
+            // Solid color background
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(.ultraThinMaterial)
+                .fill(color)
+        } else {
+            // Glass effect background
+            ZStack {
+                // Base glass layer with blur
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.ultraThinMaterial)
 
-            // Subtle inner glow
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        gradient: Gradient(colors: [
-                            Color.white.opacity(isPrimary ? 0.15 : 0.12),
-                            Color.white.opacity(isPrimary ? 0.05 : 0.04)
-                        ]),
-                        startPoint: .top,
-                        endPoint: .bottom
+                // Subtle inner glow
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            gradient: Gradient(colors: [
+                                Color.white.opacity(isPrimary ? 0.15 : 0.12),
+                                Color.white.opacity(isPrimary ? 0.05 : 0.04)
+                            ]),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     )
-                )
 
-            // Border gradient
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        gradient: Gradient(colors: [
-                            Color.white.opacity(isPrimary ? 0.4 : 0.35),
-                            Color.white.opacity(isPrimary ? 0.1 : 0.08),
-                            Color.white.opacity(isPrimary ? 0.05 : 0.04)
-                        ]),
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.5
-                )
+                // Border gradient
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            gradient: Gradient(colors: [
+                                Color.white.opacity(isPrimary ? 0.4 : 0.35),
+                                Color.white.opacity(isPrimary ? 0.1 : 0.08),
+                                Color.white.opacity(isPrimary ? 0.05 : 0.04)
+                            ]),
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.5
+                    )
+            }
         }
     }
 }

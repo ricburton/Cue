@@ -81,7 +81,11 @@ class VideoPreviewCache {
     
     /// Create a preview video from the source asset
     private func createPreviewVideo(from sourceAsset: AVAsset, assetIdentifier: String) async -> URL? {
-        let duration = sourceAsset.duration.seconds
+        // Load duration asynchronously to avoid deprecation warning
+        guard let loadedDuration = try? await sourceAsset.load(.duration) else {
+            return nil
+        }
+        let duration = loadedDuration.seconds
         guard duration.isFinite && duration > 0 else {
             return nil
         }
@@ -97,8 +101,7 @@ class VideoPreviewCache {
         }
         
         let highlightDuration: Double = 3.0 // 3 seconds per highlight
-        let totalPreviewDuration = Double(numHighlights) * highlightDuration
-        
+
         // Calculate highlight start times (distributed throughout the video)
         var highlightTimes: [CMTime] = []
         let usableDuration = max(0, duration - highlightDuration)
@@ -191,20 +194,14 @@ class VideoPreviewCache {
             return nil
         }
         
-        exportSession.outputURL = outputURL
-        exportSession.outputFileType = .mp4
         exportSession.videoComposition = videoComposition
         exportSession.shouldOptimizeForNetworkUse = true
-        
-        await exportSession.export()
-        
-        if exportSession.status == .completed {
+
+        do {
+            try await exportSession.export(to: outputURL, as: .mp4)
             return outputURL
-        } else {
-            print("Export failed with status: \(exportSession.status.rawValue)")
-            if let error = exportSession.error {
-                print("Export error: \(error.localizedDescription)")
-            }
+        } catch {
+            print("Export failed with error: \(error.localizedDescription)")
             return nil
         }
     }
