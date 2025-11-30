@@ -37,10 +37,21 @@ struct ContentView: View {
 
             // Videos Tab
             NavigationStack {
-                VideoPlayerView(
-                    shouldRestorePlayback: $shouldRestorePlayback,
-                    restoredState: $restoredState
-                )
+                if isVideoTabInitialized {
+                    VideoPlayerView(
+                        shouldRestorePlayback: $shouldRestorePlayback,
+                        restoredState: $restoredState
+                    )
+                } else {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .scaleEffect(1.2)
+                        Text("Loading videos…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
                 .tag(2)
                 .tabItem {
@@ -59,6 +70,11 @@ struct ContentView: View {
         }
         .onAppear {
             restoreLastPlaybackState()
+        }
+        .onChange(of: selectedTab) { _, newValue in
+            if newValue == 1 {
+                isVideoTabInitialized = true
+            }
         }
     }
 

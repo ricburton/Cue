@@ -127,6 +127,32 @@ final class ThumbnailContainerView: UIView {
             self.imageView.alpha = 0.0
         }
     }
+
+    func showStaticThumbnail(_ thumbnail: UIImage) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if staticImageLayer == nil {
+            let imageLayer = CALayer()
+            imageLayer.contentsGravity = .resizeAspectFill
+            imageLayer.masksToBounds = true
+            staticImageLayer = imageLayer
+            playerLayer.addSublayer(imageLayer)
+        }
+
+        staticImageLayer?.frame = bounds
+        staticImageLayer?.contents = thumbnail.cgImage
+
+        CATransaction.commit()
+    }
+
+    func clearStaticThumbnail() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        staticImageLayer?.removeFromSuperlayer()
+        staticImageLayer = nil
+        CATransaction.commit()
+    }
 }
 
 extension VideoPlayerThumbnailView {

@@ -24,6 +24,9 @@ class VideoPlayerViewModel: ObservableObject {
     }
     @Published var isLoading = false  // Track loading state
 
+    private let imageManager = PHCachingImageManager()
+    private let quickThumbnailSize = CGSize(width: 80, height: 80)
+    private let regularThumbnailSize = CGSize(width: 150, height: 150)
     private let savedVideosKey = "savedVideoIdentifiers"
 
     init() {
@@ -40,22 +43,49 @@ class VideoPlayerViewModel: ObservableObject {
         let identifiers = videos.map { $0.id }
         UserDefaults.standard.set(identifiers, forKey: savedVideosKey)
     }
+
+    private func fetchAssets(for identifiers: [String]) -> [String: PHAsset] {
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        var assets: [String: PHAsset] = [:]
+
+        fetchResult.enumerateObjects { asset, _, _ in
+            assets[asset.localIdentifier] = asset
+        }
+
+        return assets
+    }
     
     private func loadSavedVideos() {
         // Load saved video identifiers from UserDefaults
         guard let identifiers = UserDefaults.standard.array(forKey: savedVideosKey) as? [String] else {
             return
         }
-        
+
         Task {
+            let assets = fetchAssets(for: identifiers)
+
+            // Warm up the cache so subsequent thumbnail requests are faster
+            if !assets.isEmpty {
+                let options = PHImageRequestOptions()
+                options.isNetworkAccessAllowed = false
+                options.deliveryMode = .fastFormat
+                options.resizeMode = .fast
+
+                imageManager.startCachingImages(
+                    for: Array(assets.values),
+                    targetSize: regularThumbnailSize,
+                    contentMode: .aspectFill,
+                    options: options
+                )
+            }
+
             // STEP 1: Load basic video info FAST (no thumbnails) - show videos immediately
             var quickVideos: [VideoItem] = []
-            
+
             // Load basic info first (very fast, no I/O)
             for identifier in identifiers {
-                let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
-                guard let asset = fetchResult.firstObject, asset.mediaType == .video else { continue }
-                
+                guard let asset = assets[identifier], asset.mediaType == .video else { continue }
+
                 // Get basic info (fast, no network needed)
                 let duration = asset.duration
                 let name = asset.value(forKey: "filename") as? String ?? "Video"
@@ -95,9 +125,8 @@ class VideoPlayerViewModel: ObservableObject {
                     index += 1
 
                     group.addTask { [weak self] in
-                        guard let self = self else { return (identifier, nil) }
-                        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
-                        guard let asset = fetchResult.firstObject else {
+                        guard let self = self, let asset = assets[identifier] else { return (identifier, nil) }
+                        guard asset.mediaType == .video else {
                             print("⚠️ Failed to fetch asset for identifier: \(identifier)")
                             return (identifier, nil)
                         }
@@ -145,9 +174,8 @@ class VideoPlayerViewModel: ObservableObject {
                         index += 1
 
                         group.addTask { [weak self] in
-                            guard let self = self else { return (nextIdentifier, nil) }
-                            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [nextIdentifier], options: nil)
-                            guard let asset = fetchResult.firstObject else {
+                            guard let self = self, let asset = assets[nextIdentifier] else { return (nextIdentifier, nil) }
+                            guard asset.mediaType == .video else {
                                 print("⚠️ Failed to fetch asset for identifier: \(nextIdentifier)")
                                 return (nextIdentifier, nil)
                             }
@@ -346,11 +374,9 @@ class VideoPlayerViewModel: ObservableObject {
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             var hasResumed = false
             // Use very small size for fastest loading (80x80 for initial display)
-            let targetSize = CGSize(width: 80, height: 80)
-
-            PHImageManager.default().requestImage(
+            imageManager.requestImage(
                 for: asset,
-                targetSize: targetSize,
+                targetSize: quickThumbnailSize,
                 contentMode: .aspectFill,
                 options: options
             ) { image, info in
@@ -398,13 +424,13 @@ class VideoPlayerViewModel: ObservableObject {
         options.deliveryMode = .opportunistic // Accept degraded images immediately
         options.isNetworkAccessAllowed = false // Don't wait for network
         options.resizeMode = .fast // Use fast resize
-        
+
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             var hasResumed = false
             // Use smaller size for faster loading (150x150 is plenty for thumbnails)
-            PHImageManager.default().requestImage(
+            imageManager.requestImage(
                 for: asset,
-                targetSize: CGSize(width: 150, height: 150), // Smaller = faster
+                targetSize: regularThumbnailSize, // Smaller = faster
                 contentMode: .aspectFill,
                 options: options
             ) { image, info in
