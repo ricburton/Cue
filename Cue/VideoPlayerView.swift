@@ -214,6 +214,7 @@ struct VideoThumbnailView: View {
     @State private var previewURL: URL?
     @State private var isPlayingPreview = false
     @State private var previewPlayer: AVPlayer?
+    @State private var previewObserver: NSObjectProtocol?
 
     var body: some View {
         Button(action: onTap) {
@@ -294,8 +295,8 @@ struct VideoThumbnailView: View {
         player.isMuted = true
         player.actionAtItemEnd = .none
 
-        // Loop the preview
-        NotificationCenter.default.addObserver(
+        // Loop the preview (store observer for cleanup)
+        self.previewObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: player.currentItem,
             queue: .main
@@ -315,6 +316,11 @@ struct VideoThumbnailView: View {
     }
 
     private func stopPreview() {
+        // Remove observer before cleaning up player
+        if let observer = previewObserver {
+            NotificationCenter.default.removeObserver(observer)
+            previewObserver = nil
+        }
         previewPlayer?.pause()
         previewPlayer = nil
         isPlayingPreview = false
