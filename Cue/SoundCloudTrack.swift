@@ -11,6 +11,12 @@ import UIKit
 // Response wrapper for /me/likes/tracks endpoint
 struct SoundCloudLikesResponse: Codable {
     let collection: [SoundCloudLike]
+    let nextHref: String?
+
+    enum CodingKeys: String, CodingKey {
+        case collection
+        case nextHref = "next_href"
+    }
 }
 
 struct SoundCloudLike: Codable {

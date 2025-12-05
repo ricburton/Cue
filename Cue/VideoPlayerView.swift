@@ -62,6 +62,9 @@ struct VideoPlayerView: View {
                             .font(.system(size: 60))
                             .foregroundColor(.gray)
                         Text("No videos selected")
+                            .onAppear {
+                                print("📹 VideoPlayerView: Showing 'No videos selected' screen")
+                            }
                             .font(.title2)
                             .foregroundColor(.gray)
                         Text("Tap the button below to select videos from your photo library")
@@ -76,12 +79,16 @@ struct VideoPlayerView: View {
                     ProgressView()
                         .scaleEffect(1.5)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onAppear {
+                            print("📹 VideoPlayerView: Showing loading indicator (isLoading=\(viewModel.isLoading), count=\(viewModel.videos.count))")
+                        }
                 } else {
                     GeometryReader { geometry in
                         let screenWidth = geometry.size.width
                         let screenHeight = geometry.size.height
                         let padding: CGFloat = 12
                         let spacing: CGFloat = 6
+                        let _ = print("📹 VideoPlayerView: Showing video grid with \(viewModel.videos.count) videos")
                         let itemHeight = screenHeight * 0.15 // 15% of screen height
                         let totalPadding = padding * 2 + spacing
                         let itemWidth = (screenWidth - totalPadding) / 2
@@ -214,6 +221,8 @@ struct VideoThumbnailView: View {
     @State private var previewURL: URL?
     @State private var isPlayingPreview = false
     @State private var previewPlayer: AVPlayer?
+    @State private var loopObserver: NSObjectProtocol?
+    @State private var generationTask: Task<Void, Never>?
 
     var body: some View {
         Button(action: onTap) {
@@ -273,50 +282,108 @@ struct VideoThumbnailView: View {
 
     private func loadAndPlayPreview() {
         guard let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) else {
+            print("⚠️ VideoThumbnailView: No asset identifier for video \(video.name)")
             return
         }
 
-        // Check if preview already exists
-        if let url = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier) {
+        print("📹 VideoThumbnailView: loadAndPlayPreview for \(assetIdentifier)")
+
+        // Check if preview already exists AND file actually exists on disk
+        if let url = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier),
+           FileManager.default.fileExists(atPath: url.path) {
+            print("📹 VideoThumbnailView: Found cached preview at \(url.lastPathComponent)")
             startPlaying(url: url)
         } else {
-            // Generate preview in background
-            VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { url in
-                if let url = url, shouldLoadVideoPreview {
-                    startPlaying(url: url)
+            print("📹 VideoThumbnailView: No cached preview, generating...")
+            // Generate preview in background with cancellation support
+            generatePreview(for: assetIdentifier)
+        }
+    }
+
+    private func generatePreview(for assetIdentifier: String) {
+        print("📹 VideoThumbnailView: Starting preview generation for \(assetIdentifier)")
+        generationTask = Task { @MainActor in
+            await withCheckedContinuation { continuation in
+                VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { [self] url in
+                    continuation.resume()
+                    // Check if task was cancelled or view disappeared
+                    guard !Task.isCancelled, self.shouldLoadVideoPreview else {
+                        print("📹 VideoThumbnailView: Preview cancelled or view gone for \(assetIdentifier)")
+                        return
+                    }
+                    guard let url = url else {
+                        print("⚠️ VideoThumbnailView: Preview generation returned nil for \(assetIdentifier)")
+                        return
+                    }
+                    print("📹 VideoThumbnailView: Preview ready at \(url.lastPathComponent)")
+                    self.startPlaying(url: url)
                 }
             }
         }
     }
 
     private func startPlaying(url: URL) {
+        // Verify file exists before trying to play
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            print("⚠️ Preview file doesn't exist: \(url.path)")
+            // Try to regenerate the preview
+            if let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) {
+                // Delete the broken cache entry and regenerate
+                VideoPreviewCache.shared.deletePreview(for: assetIdentifier)
+                generatePreview(for: assetIdentifier)
+            }
+            return
+        }
+
+        // Don't restart if already playing
+        guard !isPlayingPreview else {
+            print("📹 VideoThumbnailView: Already playing preview")
+            return
+        }
+
+        print("📹 VideoThumbnailView: Creating player for \(url.lastPathComponent)")
         let player = AVPlayer(url: url)
         player.isMuted = true
         player.actionAtItemEnd = .none
 
-        // Loop the preview
-        NotificationCenter.default.addObserver(
+        // Loop the preview - store observer for cleanup
+        let observer = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: player.currentItem,
             queue: .main
-        ) { _ in
-            player.seek(to: .zero)
-            player.play()
+        ) { [weak player] _ in
+            player?.seek(to: .zero)
+            player?.play()
         }
+        self.loopObserver = observer
 
         self.previewPlayer = player
         self.previewURL = url
 
+        // Start playback first, then animate in
+        player.play()
+        print("📹 VideoThumbnailView: Player started, setting isPlayingPreview = true")
+
         withAnimation(.easeIn(duration: 0.3)) {
             self.isPlayingPreview = true
         }
-
-        player.play()
     }
 
     private func stopPreview() {
+        // Cancel any pending preview generation
+        generationTask?.cancel()
+        generationTask = nil
+
+        // Remove notification observer to prevent memory leak
+        if let observer = loopObserver {
+            NotificationCenter.default.removeObserver(observer)
+            loopObserver = nil
+        }
+
+        // Stop and release player
         previewPlayer?.pause()
         previewPlayer = nil
+        previewURL = nil
         isPlayingPreview = false
     }
 
@@ -555,103 +622,75 @@ struct VideoPlayerExpandedView: View {
 
                 // Video player and controls - conditional layout based on orientation
                 if isLandscape(geometry: screenGeometry) {
-                    // LANDSCAPE LAYOUT: HStack with video on left, controls on right
-                    HStack(spacing: 0) {
-                        // Left side: Video player (70% width)
-                        ZStack {
-                            if let videoPlayer = player {
-                                CustomVideoPlayerView(player: videoPlayer)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .padding(.top, 8)  // Ensure video doesn't hit dynamic island
-                            } else if let error = loadingError {
-                                VStack(spacing: 16) {
-                                    Image(systemName: "exclamationmark.triangle")
-                                        .font(.system(size: 48))
-                                        .foregroundColor(.white)
-                                    Text(error)
-                                        .foregroundColor(.white)
-                                        .multilineTextAlignment(.center)
-                                    Button("Retry") {
-                                        loadingError = nil
-                                        isLoadingVideo = true
-                                        setupPlayer()
-                                    }
+                    // LANDSCAPE LAYOUT: Fullscreen video with minimal overlay controls
+                    ZStack {
+                        // Full-screen video player
+                        if let videoPlayer = player {
+                            CustomVideoPlayerView(player: videoPlayer)
+                                .ignoresSafeArea()
+                        } else if let error = loadingError {
+                            VStack(spacing: 16) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.system(size: 48))
                                     .foregroundColor(.white)
-                                    .padding(.horizontal, 20)
-                                    .padding(.vertical, 10)
-                                    .background(Color.white.opacity(0.2))
-                                    .cornerRadius(8)
+                                Text(error)
+                                    .foregroundColor(.white)
+                                    .multilineTextAlignment(.center)
+                                Button("Retry") {
+                                    loadingError = nil
+                                    isLoadingVideo = true
+                                    setupPlayer()
                                 }
-                                .padding()
-                            } else if isLoadingVideo {
-                                ProgressView()
-                                    .tint(.white)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 10)
+                                .background(Color.white.opacity(0.2))
+                                .cornerRadius(8)
                             }
+                            .padding()
+                        } else if isLoadingVideo {
+                            ProgressView()
+                                .tint(.white)
                         }
-                        .frame(width: screenGeometry.size.width * 0.70)
 
-                        // Right side: Controls column (30% width)
-                        VStack(spacing: 0) {
-                            // Bookmark controls - hide on auto-restore
-                            if !hideBookmarkControlsOnRestore {
-                                BookmarkControls(
-                                    videoIdentifier: assetIdentifier,
-                                    currentTime: currentTime,
-                                    isBookmarked: isBookmarked,
-                                    hasNextBookmark: bookmarkManager.nextBookmark(videoIdentifier: assetIdentifier, afterTimestamp: currentTime) != nil,
-                                    hasPreviousBookmark: bookmarkManager.previousBookmark(videoIdentifier: assetIdentifier, beforeTimestamp: currentTime) != nil,
-                                    onToggleBookmark: {
-                                        toggleBookmark()
-                                    },
-                                    onPreviousBookmark: {
-                                        navigateToPreviousBookmark()
-                                    },
-                                    onNextBookmark: {
-                                        navigateToNextBookmark()
-                                    }
-                                )
-                                .padding(.top, 20)
-                                .padding(.bottom, 12)
-                            }
-
-                            // Synchronized scrubbers - bookmarks and intervals (vertical orientation)
-                            SynchronizedScrubbersView(
-                                assetIdentifier: assetIdentifier,
-                                duration: duration,
-                                currentTime: $currentTime,
-                                bookmarks: bookmarkManager.bookmarks(for: assetIdentifier),
-                                onThumbnailTap: { timestamp in
-                                    isSeeking = true
-                                    currentTime = timestamp
-                                    seekToTime(timestamp)
-                                },
-                                onDeleteBookmark: { bookmark in
-                                    bookmarkManager.removeBookmark(bookmark)
-                                    updateBookmarkState()
-                                }
-                            )
-
+                        // Overlay controls at bottom
+                        VStack {
                             Spacer()
 
-                            // Playback controls
-                            AudioPlayerControls(
-                                isPlaying: isPlaying,
-                                onPlayPause: {
-                                    togglePlayPause()
-                                },
-                                onSkipBackward: { minutes in
-                                    skipBackward(minutes: minutes)
-                                },
-                                onSkipForward: { minutes in
-                                    skipForward(minutes: minutes)
+                            // Playback controls - compact horizontal layout
+                            HStack(spacing: 24) {
+                                // Skip backward
+                                Button(action: { skipBackward(minutes: 1) }) {
+                                    Image(systemName: "gobackward.60")
+                                        .font(.system(size: 24, weight: .medium))
+                                        .foregroundColor(.white)
                                 }
+
+                                // Play/Pause
+                                Button(action: { togglePlayPause() }) {
+                                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 32, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+
+                                // Skip forward
+                                Button(action: { skipForward(minutes: 1) }) {
+                                    Image(systemName: "goforward.60")
+                                        .font(.system(size: 24, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                            }
+                            .padding(.horizontal, 40)
+                            .padding(.vertical, 16)
+                            .background(
+                                Capsule()
+                                    .fill(.ultraThinMaterial)
+                                    .opacity(0.8)
                             )
-                            .padding(.horizontal, 12)
                             .padding(.bottom, 20)
                         }
-                        .frame(width: screenGeometry.size.width * 0.30)
-                        .padding(.horizontal, 12)
                     }
+                    .ignoresSafeArea()
                 } else {
                     // PORTRAIT LAYOUT: Original VStack layout
                     VStack(spacing: 0) {
@@ -1236,26 +1275,42 @@ struct VideoPlayerExpandedView: View {
         }
         
         commandCenter.skipForwardCommand.addTarget { event in
-            guard let player = self.player else { return .commandFailed }
-            self.skipForward(minutes: 15)
+            guard self.player != nil else { return .commandFailed }
+            DispatchQueue.main.async {
+                print("⏩ Lock screen: Skip forward 15 minutes")
+                self.skipForward(minutes: 15)
+                self.updateNowPlayingInfo()
+            }
             return .success
         }
-        
+
         commandCenter.skipBackwardCommand.addTarget { event in
-            guard let player = self.player else { return .commandFailed }
-            self.skipBackward(minutes: 15)
+            guard self.player != nil else { return .commandFailed }
+            DispatchQueue.main.async {
+                print("⏪ Lock screen: Skip backward 15 minutes")
+                self.skipBackward(minutes: 15)
+                self.updateNowPlayingInfo()
+            }
             return .success
         }
         
         commandCenter.nextTrackCommand.addTarget { _ in
-            guard let player = self.player else { return .commandFailed }
-            self.skipForward(minutes: 5)  // Next button skips 5 minutes
+            guard self.player != nil else { return .commandFailed }
+            DispatchQueue.main.async {
+                print("⏭️ AirPods double-tap: Skip forward 5 minutes")
+                self.skipForward(minutes: 5)
+                self.updateNowPlayingInfo()
+            }
             return .success
         }
 
         commandCenter.previousTrackCommand.addTarget { _ in
-            guard let player = self.player else { return .commandFailed }
-            self.skipBackward(minutes: 5)  // Previous button skips 5 minutes
+            guard self.player != nil else { return .commandFailed }
+            DispatchQueue.main.async {
+                print("⏮️ AirPods triple-tap: Skip backward 5 minutes")
+                self.skipBackward(minutes: 5)
+                self.updateNowPlayingInfo()
+            }
             return .success
         }
     }

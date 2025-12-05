@@ -2,7 +2,7 @@
 //  ScrubberThumbnailCache.swift
 //  Cue
 //
-//  Simple disk-based thumbnail cache for videos
+//  Async disk-based thumbnail cache for videos with proper concurrency
 //
 
 import Foundation
@@ -10,14 +10,25 @@ import UIKit
 import Photos
 import AVFoundation
 
-/// Simple thumbnail cache that generates video frames with concurrency control
-class ScrubberThumbnailCache {
+/// Actor-based thumbnail cache that generates video frames with async/await
+actor ScrubberThumbnailCache {
     static let shared = ScrubberThumbnailCache()
 
+    // Increment this version to clear old cached thumbnails
+    // v2: Added cache versioning
+    // v3: Fixed filename sanitization for asset identifiers containing slashes
+    private static let cacheVersion = 3
+
     private let cacheDirectory: URL
-    private let semaphore = DispatchSemaphore(value: 3)  // Max 3 concurrent generations
-    private var generatingSet = Set<String>()
-    private let lock = NSLock()
+    private var generationTasks: [String: Task<UIImage?, Never>] = [:]
+    private var activeGenerations = 0
+    private let maxConcurrent = 3
+
+    /// Sanitize asset identifier to be safe for use as a filename
+    /// PHAsset identifiers can contain "/" characters which are invalid in filenames
+    nonisolated private func sanitizedFilename(for assetIdentifier: String) -> String {
+        return assetIdentifier.replacingOccurrences(of: "/", with: "_")
+    }
 
     private init() {
         let cachesPath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -25,47 +36,67 @@ class ScrubberThumbnailCache {
 
         // Create directory
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+        // Check cache version and clear if outdated
+        let versionKey = "ScrubberThumbnailCacheVersion"
+        let storedVersion = UserDefaults.standard.integer(forKey: versionKey)
+        if storedVersion < ScrubberThumbnailCache.cacheVersion {
+            try? FileManager.default.removeItem(at: cacheDirectory)
+            try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            UserDefaults.standard.set(ScrubberThumbnailCache.cacheVersion, forKey: versionKey)
+            print("📸 ThumbnailCache: Cleared old cache (version \(storedVersion) -> \(ScrubberThumbnailCache.cacheVersion))")
+        }
+
         print("📸 ThumbnailCache: Initialized at \(cacheDirectory.path)")
     }
 
-    /// Synchronously load thumbnail from disk
-    func loadThumbnail(for assetIdentifier: String) -> UIImage? {
-        let path = cacheDirectory.appendingPathComponent("\(assetIdentifier).jpg")
+    /// Load thumbnail from disk cache (synchronous, safe to call from anywhere)
+    nonisolated func loadThumbnailSync(for assetIdentifier: String) -> UIImage? {
+        let filename = sanitizedFilename(for: assetIdentifier)
+        let cachesPath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let path = cachesPath.appendingPathComponent("VideoThumbnails/\(filename).jpg")
 
         if let image = UIImage(contentsOfFile: path.path) {
             return image
         }
-
         return nil
     }
 
-    /// Generate thumbnail for a video asset (synchronous, blocking call with concurrency control)
-    func generateThumbnail(for assetIdentifier: String) -> UIImage? {
-        // Check if already cached first (fast path)
-        if let cached = loadThumbnail(for: assetIdentifier) {
+    /// Async load thumbnail - checks cache first, generates if needed
+    func loadThumbnail(for assetIdentifier: String) async -> UIImage? {
+        // Check disk cache first
+        if let cached = loadThumbnailSync(for: assetIdentifier) {
             return cached
         }
 
-        // Check if already generating
-        lock.lock()
-        if generatingSet.contains(assetIdentifier) {
-            lock.unlock()
-            // Wait a bit and check cache again
-            Thread.sleep(forTimeInterval: 0.5)
-            return loadThumbnail(for: assetIdentifier)
-        }
-        generatingSet.insert(assetIdentifier)
-        lock.unlock()
-
-        // Wait for available slot (max 3 concurrent)
-        semaphore.wait()
-        defer {
-            semaphore.signal()
-            lock.lock()
-            generatingSet.remove(assetIdentifier)
-            lock.unlock()
+        // Check if already generating (deduplication)
+        if let existingTask = generationTasks[assetIdentifier] {
+            return await existingTask.value
         }
 
+        // Wait for slot if at max concurrency
+        while activeGenerations >= maxConcurrent {
+            try? await Task.sleep(nanoseconds: 50_000_000) // 50ms
+        }
+
+        // Create generation task
+        let task = Task<UIImage?, Never> {
+            await generateThumbnailInternal(for: assetIdentifier)
+        }
+        generationTasks[assetIdentifier] = task
+        activeGenerations += 1
+
+        let result = await task.value
+
+        // Cleanup
+        generationTasks.removeValue(forKey: assetIdentifier)
+        activeGenerations -= 1
+
+        return result
+    }
+
+    /// Internal generation - called within actor context
+    private func generateThumbnailInternal(for assetIdentifier: String) async -> UIImage? {
         print("📸 ThumbnailCache: Generating thumbnail for \(assetIdentifier)")
 
         // Fetch PHAsset
@@ -75,135 +106,126 @@ class ScrubberThumbnailCache {
             return nil
         }
 
-        // Use semaphore to make async call synchronous
-        var resultImage: UIImage?
-        let requestSemaphore = DispatchSemaphore(value: 0)
+        // Request video asset with timeout
+        let avAsset: AVAsset? = await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = false
+            options.deliveryMode = .fastFormat
 
-        // Request video asset
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = false  // Only local videos
-        options.deliveryMode = .fastFormat
-
-        PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
-            defer { requestSemaphore.signal() }
-
-            guard let avAsset = avAsset else {
-                if let info = info {
-                    print("⚠️ ThumbnailCache: Failed to get AVAsset - info: \(info)")
-                } else {
-                    print("⚠️ ThumbnailCache: Failed to get AVAsset - no info")
-                }
-                return
+            var hasResumed = false
+            let resumeOnce: (AVAsset?) -> Void = { result in
+                guard !hasResumed else { return }
+                hasResumed = true
+                continuation.resume(returning: result)
             }
 
-            // Get video duration to calculate smart time points
-            // Use async load for duration to avoid deprecation warning
-            var duration: Double = 0
-            let durationSemaphore = DispatchSemaphore(value: 0)
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
+                resumeOnce(avAsset)
+            }
+
+            // Timeout after 5 seconds
             Task {
-                if let loadedDuration = try? await avAsset.load(.duration) {
-                    duration = CMTimeGetSeconds(loadedDuration)
-                }
-                durationSemaphore.signal()
-            }
-            durationSemaphore.wait()
-            print("📸 ThumbnailCache: Video duration: \(duration)s")
-
-            // Generate thumbnail using AVAssetImageGenerator
-            let generator = AVAssetImageGenerator(asset: avAsset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 200, height: 200)
-
-            // Calculate time points based on video duration
-            var timePoints: [Double] = []
-            if duration > 10 {
-                // For longer videos, try at 10%, 25%, 40%, 50% of duration
-                timePoints = [
-                    duration * 0.10,
-                    duration * 0.25,
-                    duration * 0.40,
-                    duration * 0.50,
-                    2.0,
-                    5.0
-                ]
-            } else if duration > 3 {
-                // For medium videos, try a few fixed points
-                timePoints = [2.0, 1.0, duration * 0.5, 0.5]
-            } else {
-                // For short videos, try beginning and middle
-                timePoints = [0.5, duration * 0.5, 1.0, 0.1]
-            }
-
-            // Keep track of all frames and their brightness
-            var bestImage: UIImage?
-            var bestBrightness: Double = 0
-
-            for timeInSeconds in timePoints {
-                // Skip if time exceeds duration
-                guard timeInSeconds < duration else { continue }
-
-                let time = CMTime(seconds: timeInSeconds, preferredTimescale: 600)
-                var generatedImage: UIImage?
-                let imageSemaphore = DispatchSemaphore(value: 0)
-
-                generator.generateCGImageAsynchronously(for: time) { cgImage, actualTime, error in
-                    defer { imageSemaphore.signal() }
-
-                    if let error = error {
-                        print("⚠️ ThumbnailCache: Failed at \(String(format: "%.1f", timeInSeconds))s: \(error)")
-                        return
-                    }
-
-                    guard let cgImage = cgImage else { return }
-                    generatedImage = UIImage(cgImage: cgImage)
-                }
-
-                imageSemaphore.wait()
-
-                guard let image = generatedImage else { continue }
-
-                // Calculate brightness
-                let brightness = self.calculateBrightness(image)
-                print("📸 ThumbnailCache: Frame at \(String(format: "%.1f", timeInSeconds))s - brightness: \(String(format: "%.1f", brightness))")
-
-                // Keep track of brightest image
-                if brightness > bestBrightness {
-                    bestBrightness = brightness
-                    bestImage = image
-                }
-
-                // If we find a good bright frame, use it immediately
-                if brightness > 20 {
-                    print("✅ ThumbnailCache: Found good frame at \(String(format: "%.1f", timeInSeconds))s")
-                    resultImage = image
-                    break
-                }
-            }
-
-            // If no good frame found, use the brightest one we got
-            if resultImage == nil && bestImage != nil {
-                print("⚠️ ThumbnailCache: No bright frame found, using brightest (\(String(format: "%.1f", bestBrightness)))")
-                resultImage = bestImage
-            }
-
-            // Save to cache if we got anything
-            if let finalImage = resultImage, let jpegData = finalImage.jpegData(compressionQuality: 0.8) {
-                let path = self.cacheDirectory.appendingPathComponent("\(assetIdentifier).jpg")
-                try? jpegData.write(to: path)
-                print("✅ ThumbnailCache: Saved thumbnail")
-            } else {
-                print("⚠️ ThumbnailCache: Failed to generate any thumbnail")
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                resumeOnce(nil)
             }
         }
 
-        // Wait for completion (timeout after 10 seconds for longer videos)
-        _ = requestSemaphore.wait(timeout: .now() + 10.0)
+        guard let avAsset = avAsset else {
+            print("⚠️ ThumbnailCache: Failed to get AVAsset (timeout or error)")
+            return nil
+        }
 
-        return resultImage
+        // Get duration
+        let duration: Double
+        do {
+            let durationTime = try await avAsset.load(.duration)
+            duration = CMTimeGetSeconds(durationTime)
+        } catch {
+            print("⚠️ ThumbnailCache: Failed to load duration: \(error)")
+            duration = 10 // Default assumption
+        }
+
+        print("📸 ThumbnailCache: Video duration: \(duration)s")
+
+        // Generate thumbnail
+        let generator = AVAssetImageGenerator(asset: avAsset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 200, height: 200)
+
+        // Calculate time points
+        let timePoints = calculateTimePoints(for: duration)
+
+        var bestImage: UIImage?
+        var bestBrightness: Double = 0
+
+        for timeInSeconds in timePoints {
+            guard timeInSeconds < duration else { continue }
+
+            let time = CMTime(seconds: timeInSeconds, preferredTimescale: 600)
+
+            // Generate frame with timeout
+            let image: UIImage? = await withCheckedContinuation { continuation in
+                var hasResumed = false
+                let resumeOnce: (UIImage?) -> Void = { result in
+                    guard !hasResumed else { return }
+                    hasResumed = true
+                    continuation.resume(returning: result)
+                }
+
+                generator.generateCGImageAsynchronously(for: time) { cgImage, _, error in
+                    if let cgImage = cgImage {
+                        resumeOnce(UIImage(cgImage: cgImage))
+                    } else {
+                        resumeOnce(nil)
+                    }
+                }
+
+                // Timeout after 2 seconds per frame
+                Task {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    resumeOnce(nil)
+                }
+            }
+
+            guard let image = image else { continue }
+
+            let brightness = calculateBrightness(image)
+
+            if brightness > bestBrightness {
+                bestBrightness = brightness
+                bestImage = image
+            }
+
+            // Good enough frame found
+            if brightness > 20 {
+                print("✅ ThumbnailCache: Found good frame at \(String(format: "%.1f", timeInSeconds))s")
+                break
+            }
+        }
+
+        // Save to cache
+        if let finalImage = bestImage, let jpegData = finalImage.jpegData(compressionQuality: 0.8) {
+            let filename = sanitizedFilename(for: assetIdentifier)
+            let path = cacheDirectory.appendingPathComponent("\(filename).jpg")
+            try? jpegData.write(to: path)
+            print("✅ ThumbnailCache: Saved thumbnail for \(assetIdentifier)")
+        }
+
+        return bestImage
+    }
+
+    private func calculateTimePoints(for duration: Double) -> [Double] {
+        if duration > 10 {
+            return [duration * 0.10, duration * 0.25, duration * 0.40, duration * 0.50, 2.0, 5.0]
+        } else if duration > 3 {
+            return [2.0, 1.0, duration * 0.5, 0.5]
+        } else {
+            return [0.5, duration * 0.5, 1.0, 0.1]
+        }
     }
 
     /// Calculate average brightness of an image (0-255)
-    private func calculateBrightness(_ image: UIImage) -> Double {
+    nonisolated private func calculateBrightness(_ image: UIImage) -> Double {
         guard let cgImage = image.cgImage else { return 0 }
 
         let width = cgImage.width
@@ -228,7 +250,6 @@ class ScrubberThumbnailCache {
 
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // Sample pixels to calculate average brightness
         var totalBrightness: Double = 0
         let sampleCount = 100
         let step = max(1, pixelData.count / (sampleCount * 4))
@@ -240,8 +261,7 @@ class ScrubberThumbnailCache {
             totalBrightness += (r + g + b) / 3.0
         }
 
-        let avgBrightness = totalBrightness / Double(sampleCount)
-        return avgBrightness
+        return totalBrightness / Double(sampleCount)
     }
 
     /// Clear all cached thumbnails

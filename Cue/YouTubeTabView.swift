@@ -190,7 +190,25 @@ struct YouTubeTabView: View {
             .task {
                 if isInitialLoad {
                     isInitialLoad = false
+
+                    // STEP 1: Load cached data immediately for instant display
+                    if service.hasCachedData() {
+                        await MainActor.run {
+                            service.videos = service.getCachedVideos()
+                        }
+                        // Load cached thumbnails for displayed videos
+                        await loadCachedThumbnails()
+
+                        // If cache is still valid, just load missing thumbnails
+                        if service.isCacheValid() {
+                            await loadMissingThumbnails()
+                            return
+                        }
+                    }
+
+                    // STEP 2: Fetch fresh data (cache expired or empty)
                     await service.fetchAllCategories()
+                    await loadMissingThumbnails()
                 }
             }
             .sheet(isPresented: $showAuthView) {
@@ -762,20 +780,46 @@ struct YouTubeTabView: View {
     }
 
     private func loadThumbnail(for video: YouTubeVideo) {
-        guard thumbnails[video.id] == nil,
-              let urlString = video.thumbnailURL,
-              let url = URL(string: urlString) else { return }
+        guard thumbnails[video.id] == nil else { return }
 
         Task {
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                if let image = UIImage(data: data) {
+            // Use the thumbnail cache (checks disk first, fetches if needed)
+            if let image = await YouTubeThumbnailCache.shared.getOrFetchThumbnail(
+                for: video.id,
+                thumbnailURL: video.thumbnailURL
+            ) {
+                await MainActor.run {
+                    thumbnails[video.id] = image
+                }
+            }
+        }
+    }
+
+    /// Load thumbnails from disk cache for instant display
+    private func loadCachedThumbnails() async {
+        let allVideos = service.videos.values.flatMap { $0 }
+        for video in allVideos {
+            if let cached = await YouTubeThumbnailCache.shared.getThumbnail(for: video.id) {
+                await MainActor.run {
+                    thumbnails[video.id] = cached
+                }
+            }
+        }
+    }
+
+    /// Load any missing thumbnails from network
+    private func loadMissingThumbnails() async {
+        let allVideos = service.videos.values.flatMap { $0 }
+        for video in allVideos {
+            if thumbnails[video.id] == nil {
+                if let image = await YouTubeThumbnailCache.shared.getOrFetchThumbnail(
+                    for: video.id,
+                    thumbnailURL: video.thumbnailURL
+                ) {
                     await MainActor.run {
                         thumbnails[video.id] = image
                     }
                 }
-            } catch {
-                print("YouTube: Failed to load thumbnail for \(video.id)")
             }
         }
     }

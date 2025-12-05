@@ -460,12 +460,16 @@ struct YouTubeMixPlayerView: View {
         commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.skipForwardCommand.removeTarget(nil)
         commandCenter.skipBackwardCommand.removeTarget(nil)
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
 
         commandCenter.playCommand.isEnabled = true
         commandCenter.pauseCommand.isEnabled = true
         commandCenter.togglePlayPauseCommand.isEnabled = true
         commandCenter.skipForwardCommand.isEnabled = true
         commandCenter.skipBackwardCommand.isEnabled = true
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.isEnabled = true
 
         commandCenter.skipForwardCommand.preferredIntervals = [NSNumber(value: 300), NSNumber(value: 900)]
         commandCenter.skipBackwardCommand.preferredIntervals = [NSNumber(value: 300), NSNumber(value: 900)]
@@ -486,12 +490,31 @@ struct YouTubeMixPlayerView: View {
         }
 
         commandCenter.skipForwardCommand.addTarget { _ in
+            print("⏩ Lock screen: Skip forward 15 minutes")
             self.skipForward(minutes: 15)
+            self.updateNowPlayingInfo()
             return .success
         }
 
         commandCenter.skipBackwardCommand.addTarget { _ in
+            print("⏪ Lock screen: Skip backward 15 minutes")
             self.skipBackward(minutes: 15)
+            self.updateNowPlayingInfo()
+            return .success
+        }
+
+        // Next/Previous buttons skip 5 minutes (for AirPods double/triple tap, car remote)
+        commandCenter.nextTrackCommand.addTarget { _ in
+            print("⏭️ AirPods double-tap: Skip forward 5 minutes")
+            self.skipForward(minutes: 5)
+            self.updateNowPlayingInfo()
+            return .success
+        }
+
+        commandCenter.previousTrackCommand.addTarget { _ in
+            print("⏮️ AirPods triple-tap: Skip backward 5 minutes")
+            self.skipBackward(minutes: 5)
+            self.updateNowPlayingInfo()
             return .success
         }
 
@@ -540,6 +563,8 @@ struct YouTubeMixPlayerView: View {
         commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.skipForwardCommand.removeTarget(nil)
         commandCenter.skipBackwardCommand.removeTarget(nil)
+        commandCenter.nextTrackCommand.removeTarget(nil)
+        commandCenter.previousTrackCommand.removeTarget(nil)
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
 

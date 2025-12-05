@@ -11,31 +11,54 @@ import Photos
 
 class VideoPreviewCache {
     static let shared = VideoPreviewCache()
-    
+
+    // Increment this version when preview generation logic changes
+    // This will clear old broken previews and regenerate them
+    // v2: Fixed video orientation/rotation handling
+    // v3: Reset all previews after async thumbnail cache rewrite
+    // v4: Fixed filename sanitization for asset identifiers containing slashes
+    private static let cacheVersion = 4
+
     private let cacheDirectory: URL
     private let fileManager = FileManager.default
-    
+
+    /// Sanitize asset identifier to be safe for use as a filename
+    /// PHAsset identifiers can contain "/" characters which are invalid in filenames
+    private func sanitizedFilename(for assetIdentifier: String) -> String {
+        return assetIdentifier.replacingOccurrences(of: "/", with: "_")
+    }
+
     private init() {
         // Create cache directory in app's documents directory
         let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         cacheDirectory = documentsPath.appendingPathComponent("VideoPreviews", isDirectory: true)
-        
+
         // Create directory if it doesn't exist
         try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+        // Check cache version and clear if outdated
+        let versionKey = "VideoPreviewCacheVersion"
+        let storedVersion = UserDefaults.standard.integer(forKey: versionKey)
+        if storedVersion < VideoPreviewCache.cacheVersion {
+            clearCache()
+            UserDefaults.standard.set(VideoPreviewCache.cacheVersion, forKey: versionKey)
+        }
     }
     
     /// Get the cached preview URL for a video asset identifier
     func getPreviewURL(for assetIdentifier: String) -> URL? {
-        let previewURL = cacheDirectory.appendingPathComponent("\(assetIdentifier).mp4")
+        let filename = sanitizedFilename(for: assetIdentifier)
+        let previewURL = cacheDirectory.appendingPathComponent("\(filename).mp4")
         if fileManager.fileExists(atPath: previewURL.path) {
             return previewURL
         }
         return nil
     }
-    
+
     /// Check if a preview exists for the asset identifier
     func hasPreview(for assetIdentifier: String) -> Bool {
-        let previewURL = cacheDirectory.appendingPathComponent("\(assetIdentifier).mp4")
+        let filename = sanitizedFilename(for: assetIdentifier)
+        let previewURL = cacheDirectory.appendingPathComponent("\(filename).mp4")
         return fileManager.fileExists(atPath: previewURL.path)
     }
     
@@ -165,50 +188,85 @@ class VideoPreviewCache {
         // Get video properties for export
         let naturalSize = try? await sourceVideoTrack.load(.naturalSize)
         let preferredTransform = try? await sourceVideoTrack.load(.preferredTransform)
-        
+
+        // Calculate the correct render size accounting for video rotation
+        var renderSize = naturalSize ?? CGSize(width: 1920, height: 1080)
+        var finalTransform = preferredTransform ?? .identity
+
+        if let transform = preferredTransform, let size = naturalSize {
+            // Check rotation angle from transform matrix
+            let angle = atan2(transform.b, transform.a)
+
+            // Check if video is rotated 90 or 270 degrees (portrait video)
+            let isRotated90or270 = abs(abs(angle) - .pi / 2) < 0.01
+
+            if isRotated90or270 {
+                // Swap width and height for portrait videos
+                renderSize = CGSize(width: size.height, height: size.width)
+
+                // Adjust transform to properly position the rotated video
+                if angle > 0 {
+                    // 90 degree rotation (portrait right side up)
+                    finalTransform = CGAffineTransform(translationX: size.height, y: 0).rotated(by: .pi / 2)
+                } else {
+                    // -90 degree rotation (portrait upside down)
+                    finalTransform = CGAffineTransform(translationX: 0, y: size.width).rotated(by: -.pi / 2)
+                }
+            } else if abs(abs(angle) - .pi) < 0.01 {
+                // 180 degree rotation (upside down landscape)
+                renderSize = size
+                finalTransform = CGAffineTransform(translationX: size.width, y: size.height).rotated(by: .pi)
+            }
+            // For 0 degree rotation (normal landscape), use default transform
+        }
+
         // Create video composition for proper orientation
         let videoComposition = AVMutableVideoComposition()
-        videoComposition.renderSize = naturalSize ?? CGSize(width: 1920, height: 1080)
+        videoComposition.renderSize = renderSize
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
-        
+
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = CMTimeRange(start: .zero, duration: composition.duration)
-        
+
         let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
-        if let transform = preferredTransform {
-            layerInstruction.setTransform(transform, at: .zero)
-        }
+        layerInstruction.setTransform(finalTransform, at: .zero)
         instruction.layerInstructions = [layerInstruction]
         videoComposition.instructions = [instruction]
         
         // Export the composition
-        let outputURL = cacheDirectory.appendingPathComponent("\(assetIdentifier).mp4")
+        let filename = sanitizedFilename(for: assetIdentifier)
+        let outputURL = cacheDirectory.appendingPathComponent("\(filename).mp4")
         
         // Remove existing file if it exists
         try? fileManager.removeItem(at: outputURL)
         
+        // Use LowQuality for faster export (2-3x faster than MediumQuality)
         guard let exportSession = AVAssetExportSession(
             asset: composition,
-            presetName: AVAssetExportPresetMediumQuality
+            presetName: AVAssetExportPresetLowQuality
         ) else {
+            print("⚠️ Preview: Failed to create export session for \(assetIdentifier)")
             return nil
         }
-        
+
         exportSession.videoComposition = videoComposition
         exportSession.shouldOptimizeForNetworkUse = true
 
+        print("📹 Preview: Starting export for \(assetIdentifier)")
         do {
             try await exportSession.export(to: outputURL, as: .mp4)
+            print("✅ Preview: Completed export for \(assetIdentifier)")
             return outputURL
         } catch {
-            print("Export failed with error: \(error.localizedDescription)")
+            print("❌ Preview: Export failed for \(assetIdentifier): \(error.localizedDescription)")
             return nil
         }
     }
     
     /// Delete cached preview for an asset identifier
     func deletePreview(for assetIdentifier: String) {
-        let previewURL = cacheDirectory.appendingPathComponent("\(assetIdentifier).mp4")
+        let filename = sanitizedFilename(for: assetIdentifier)
+        let previewURL = cacheDirectory.appendingPathComponent("\(filename).mp4")
         try? fileManager.removeItem(at: previewURL)
     }
     

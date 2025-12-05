@@ -53,30 +53,32 @@ struct SpectrumBarsVisualizer: View {
     @ObservedObject var analyzer: AudioAnalyzer
 
     var body: some View {
-        GeometryReader { geometry in
-            VStack {
-                Spacer()
-                HStack(alignment: .bottom, spacing: 2) {
-                    ForEach(0..<analyzer.frequencyBands.count, id: \.self) { index in
-                        let height = CGFloat(analyzer.frequencyBands[index]) * geometry.size.height
-                        let hue = Double(index) / Double(analyzer.frequencyBands.count) * 0.7
+        Canvas { context, size in
+            let barCount = analyzer.frequencyBands.count
+            let spacing: CGFloat = 2
+            let barWidth = (size.width - CGFloat(barCount - 1) * spacing - 16) / CGFloat(barCount)
+            let startX: CGFloat = 8
 
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(
-                                LinearGradient(
-                                    gradient: Gradient(colors: [
-                                        Color(hue: hue, saturation: 0.8, brightness: 1.0),
-                                        Color(hue: hue + 0.1, saturation: 0.9, brightness: 0.7)
-                                    ]),
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .frame(height: max(4, height))
-                            .animation(.easeOut(duration: 0.1), value: analyzer.frequencyBands[index])
-                    }
-                }
-                .padding(.horizontal, 8)
+            for index in 0..<barCount {
+                let height = CGFloat(analyzer.frequencyBands[index]) * size.height
+                let x = startX + CGFloat(index) * (barWidth + spacing)
+                let y = size.height - max(4, height)
+                let hue = Double(index) / Double(barCount) * 0.7
+
+                let rect = CGRect(x: x, y: y, width: barWidth, height: max(4, height))
+                let path = RoundedRectangle(cornerRadius: 2).path(in: rect)
+
+                context.fill(
+                    path,
+                    with: .linearGradient(
+                        Gradient(colors: [
+                            Color(hue: hue, saturation: 0.8, brightness: 1.0),
+                            Color(hue: hue + 0.1, saturation: 0.9, brightness: 0.7)
+                        ]),
+                        startPoint: CGPoint(x: x, y: y),
+                        endPoint: CGPoint(x: x, y: size.height)
+                    )
+                )
             }
         }
         .background(Color.black.opacity(0.3))
@@ -178,39 +180,35 @@ struct CircularWaveformRing: View {
 struct ParticleFieldVisualizer: View {
     @ObservedObject var analyzer: AudioAnalyzer
     @State private var particles: [Particle] = []
+    @State private var frameCount: Int = 0
 
-    struct Particle: Identifiable {
-        let id = UUID()
+    struct Particle {
         var x: CGFloat
         var y: CGFloat
         var vx: CGFloat
         var vy: CGFloat
-        var size: CGFloat
+        var baseSize: CGFloat
         var hue: Double
     }
 
     var body: some View {
         GeometryReader { geometry in
-            TimelineView(.animation) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                 Canvas { context, size in
-                    // Update and draw particles
-                    for particle in particles {
-                        let rect = CGRect(
-                            x: particle.x - particle.size / 2,
-                            y: particle.y - particle.size / 2,
-                            width: particle.size,
-                            height: particle.size
-                        )
+                    let bass = CGFloat(analyzer.bassLevel)
 
-                        let color = Color(
-                            hue: particle.hue,
-                            saturation: 0.8,
-                            brightness: 0.9
+                    for particle in particles {
+                        let pulsedSize = particle.baseSize * (1 + bass * 0.5)
+                        let rect = CGRect(
+                            x: particle.x - pulsedSize / 2,
+                            y: particle.y - pulsedSize / 2,
+                            width: pulsedSize,
+                            height: pulsedSize
                         )
 
                         context.fill(
                             Circle().path(in: rect),
-                            with: .color(color.opacity(0.7))
+                            with: .color(Color(hue: particle.hue, saturation: 0.8, brightness: 0.9).opacity(0.7))
                         )
                     }
                 }
@@ -226,13 +224,13 @@ struct ParticleFieldVisualizer: View {
     }
 
     private func initializeParticles(in size: CGSize) {
-        particles = (0..<100).map { _ in
+        particles = (0..<50).map { _ in
             Particle(
                 x: CGFloat.random(in: 0...size.width),
                 y: CGFloat.random(in: 0...size.height),
                 vx: CGFloat.random(in: -1...1),
                 vy: CGFloat.random(in: -1...1),
-                size: CGFloat.random(in: 2...6),
+                baseSize: CGFloat.random(in: 3...8),
                 hue: Double.random(in: 0...1)
             )
         }
@@ -243,18 +241,13 @@ struct ParticleFieldVisualizer: View {
         let treble = CGFloat(analyzer.trebleLevel)
 
         for i in 0..<particles.count {
-            // Move particles
             particles[i].x += particles[i].vx * (1 + bass * 3)
             particles[i].y += particles[i].vy * (1 + treble * 2)
 
-            // Wrap around edges
             if particles[i].x < 0 { particles[i].x = size.width }
             if particles[i].x > size.width { particles[i].x = 0 }
             if particles[i].y < 0 { particles[i].y = size.height }
             if particles[i].y > size.height { particles[i].y = 0 }
-
-            // Pulse size with bass
-            particles[i].size = CGFloat.random(in: 2...6) * (1 + bass)
         }
     }
 }
@@ -266,7 +259,7 @@ struct FluidGradientVisualizer: View {
     @State private var phase: Double = 0
 
     var body: some View {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
             Canvas { context, size in
                 let bass = Double(analyzer.bassLevel)
                 let mid = Double(analyzer.midLevel)
@@ -297,7 +290,7 @@ struct FluidGradientVisualizer: View {
                 }
             }
             .onChange(of: timeline.date) { _, _ in
-                phase += 0.02
+                phase += 0.03
             }
         }
         .background(Color.black)

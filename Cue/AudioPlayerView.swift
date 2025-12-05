@@ -2,7 +2,7 @@
 //  AudioPlayerView.swift
 //  Cue
 //
-//  Full-screen audio player for imported audio files with visualizations
+//  Refined full-screen audio player with Liquid Glass aesthetics
 //
 
 import SwiftUI
@@ -136,49 +136,66 @@ struct AudioPlayerView: View {
 
     private func portraitLayout(geometry: GeometryProxy) -> some View {
         VStack(spacing: 16) {
-            // Back button
+            // Back button - refined glass style
             HStack {
                 Button(action: {
                     savePlaybackProgress()
                     onDismiss()
                 }) {
                     Image(systemName: "chevron.down")
-                        .font(.title2)
-                        .foregroundColor(.white)
-                        .padding()
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                        .frame(width: 44, height: 44)
+                        .background(
+                            Circle()
+                                .fill(.ultraThinMaterial)
+                                .opacity(0.6)
+                        )
                 }
+                .padding(.leading, 16)
                 Spacer()
             }
 
-            // Visualizer
+            // Visualizer with refined container
             AudioVisualizerView(
                 analyzer: audioAnalyzer,
                 selectedIndex: $selectedVisualizerIndex
             )
-            .frame(height: geometry.size.height * 0.35)
-            .cornerRadius(16)
-            .padding(.horizontal)
+            .frame(height: geometry.size.height * 0.32)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.2), Color.white.opacity(0.05)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.5
+                    )
+            )
+            .shadow(color: .black.opacity(0.3), radius: 16, x: 0, y: 8)
+            .padding(.horizontal, 16)
 
-            // Track info
+            // Track info - refined typography
             VStack(spacing: 8) {
                 Text(file.title)
-                    .font(.title3)
-                    .fontWeight(.semibold)
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
 
                 if let artist = file.artist {
                     Text(artist)
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.7))
+                        .font(.system(size: 15, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.6))
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, 20)
 
             Spacer()
 
-            // Bookmark controls - circle heart with navigation
+            // Bookmark controls
             BookmarkControls(
                 videoIdentifier: fileIdentifier,
                 currentTime: currentTime,
@@ -189,69 +206,17 @@ struct AudioPlayerView: View {
                 onPreviousBookmark: goToPreviousBookmark,
                 onNextBookmark: goToNextBookmark
             )
-            .padding(.horizontal)
 
-            // Bookmarks list - horizontal scroll like SoundCloud
-            if !bookmarkManager.bookmarks(for: fileIdentifier).isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(bookmarkManager.bookmarks(for: fileIdentifier)) { bookmark in
-                            Button(action: {
-                                if longPressedBookmarkId == bookmark.id {
-                                    withAnimation {
-                                        longPressedBookmarkId = nil
-                                    }
-                                } else {
-                                    seek(to: bookmark.timestamp)
-                                }
-                            }) {
-                                ZStack {
-                                    VStack(spacing: 4) {
-                                        Image(systemName: "heart.fill")
-                                            .foregroundColor(.red)
-                                            .font(.caption)
-                                        Text(formatTimestamp(bookmark.timestamp))
-                                            .font(.caption2)
-                                            .foregroundColor(.white)
-                                    }
-                                    .padding(8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .fill(.ultraThinMaterial)
-                                    )
-
-                                    // Delete button overlay
-                                    if longPressedBookmarkId == bookmark.id {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.title2)
-                                            .foregroundColor(.white)
-                                            .background(
-                                                Circle()
-                                                    .fill(Color.red)
-                                                    .frame(width: 28, height: 28)
-                                            )
-                                            .offset(x: 20, y: -20)
-                                            .onTapGesture {
-                                                withAnimation {
-                                                    longPressedBookmarkId = nil
-                                                }
-                                                bookmarkManager.removeBookmark(bookmark)
-                                                updateBookmarkState()
-                                            }
-                                    }
-                                }
-                            }
-                            .onLongPressGesture(minimumDuration: 0.5) {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                                    longPressedBookmarkId = bookmark.id
-                                }
-                            }
-                        }
+            // Bookmarks list - refined chip styling
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(bookmarkManager.bookmarks(for: fileIdentifier)) { bookmark in
+                        bookmarkChip(bookmark)
                     }
-                    .padding(.horizontal, 20)
                 }
-                .frame(height: 60)
+                .padding(.horizontal, 16)
             }
+            .frame(height: 48)
 
             // Scrubber
             SimpleScrubberView(
@@ -260,7 +225,7 @@ struct AudioPlayerView: View {
                 isDragging: $isDragging,
                 onSeek: seek
             )
-            .padding(.horizontal)
+            .padding(.horizontal, 16)
 
             // Playback controls
             AudioPlayerControls(
@@ -269,8 +234,8 @@ struct AudioPlayerView: View {
                 onSkipBackward: { skipBackward(minutes: $0) },
                 onSkipForward: { skipForward(minutes: $0) }
             )
-            .padding(.horizontal)
-            .padding(.bottom, 32)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
         }
     }
 
@@ -284,45 +249,63 @@ struct AudioPlayerView: View {
                     analyzer: audioAnalyzer,
                     selectedIndex: $selectedVisualizerIndex
                 )
-                .cornerRadius(16)
-                .padding()
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.2), Color.white.opacity(0.05)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.5
+                        )
+                )
+                .shadow(color: .black.opacity(0.3), radius: 16, x: 0, y: 8)
+                .padding(16)
             }
             .frame(width: geometry.size.width * 0.65)
 
             // Right side: Controls (35%)
-            VStack(spacing: 8) {
-                // Back button
+            VStack(spacing: 10) {
+                // Back button - refined style
                 HStack {
                     Spacer()
                     Button(action: {
                         savePlaybackProgress()
                         onDismiss()
                     }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundColor(.white.opacity(0.7))
+                            .frame(width: 32, height: 32)
+                            .background(
+                                Circle()
+                                    .fill(.ultraThinMaterial)
+                                    .opacity(0.6)
+                            )
                     }
-                    .padding()
+                    .padding(.trailing, 12)
+                    .padding(.top, 8)
                 }
 
-                // Track info
-                VStack(spacing: 4) {
+                // Track info - refined typography
+                VStack(spacing: 6) {
                     Text(file.title)
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
 
                     if let artist = file.artist {
                         Text(artist)
-                            .font(.caption)
-                            .foregroundColor(.white.opacity(0.7))
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .foregroundColor(.white.opacity(0.6))
                     }
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 12)
 
-                // Bookmark controls - circle heart with navigation
+                // Bookmark controls
                 BookmarkControls(
                     videoIdentifier: fileIdentifier,
                     currentTime: currentTime,
@@ -335,65 +318,15 @@ struct AudioPlayerView: View {
                 )
 
                 // Bookmarks list - vertical scrolling for landscape
-                if !bookmarkManager.bookmarks(for: fileIdentifier).isEmpty {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 8) {
-                            ForEach(bookmarkManager.bookmarks(for: fileIdentifier)) { bookmark in
-                                Button(action: {
-                                    if longPressedBookmarkId == bookmark.id {
-                                        withAnimation {
-                                            longPressedBookmarkId = nil
-                                        }
-                                    } else {
-                                        seek(to: bookmark.timestamp)
-                                    }
-                                }) {
-                                    ZStack {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "heart.fill")
-                                                .foregroundColor(.red)
-                                                .font(.caption2)
-                                            Text(formatTimestamp(bookmark.timestamp))
-                                                .font(.caption2)
-                                                .foregroundColor(.white)
-                                        }
-                                        .padding(6)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .fill(.ultraThinMaterial)
-                                        )
-
-                                        if longPressedBookmarkId == bookmark.id {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.callout)
-                                                .foregroundColor(.white)
-                                                .background(
-                                                    Circle()
-                                                        .fill(Color.red)
-                                                        .frame(width: 20, height: 20)
-                                                )
-                                                .offset(x: 30, y: -12)
-                                                .onTapGesture {
-                                                    withAnimation {
-                                                        longPressedBookmarkId = nil
-                                                    }
-                                                    bookmarkManager.removeBookmark(bookmark)
-                                                    updateBookmarkState()
-                                                }
-                                        }
-                                    }
-                                }
-                                .onLongPressGesture(minimumDuration: 0.5) {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                                        longPressedBookmarkId = bookmark.id
-                                    }
-                                }
-                            }
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 6) {
+                        ForEach(bookmarkManager.bookmarks(for: fileIdentifier)) { bookmark in
+                            bookmarkChip(bookmark)
                         }
-                        .padding(.horizontal, 8)
                     }
-                    .frame(maxHeight: 100)
+                    .padding(.horizontal, 8)
                 }
+                .frame(height: 80)
 
                 Spacer()
 
@@ -413,7 +346,7 @@ struct AudioPlayerView: View {
                     onSkipBackward: { skipBackward(minutes: $0) },
                     onSkipForward: { skipForward(minutes: $0) }
                 )
-                .padding(.bottom, 16)
+                .padding(.bottom, 20)
             }
             .frame(width: geometry.size.width * 0.35)
         }
@@ -453,6 +386,16 @@ struct AudioPlayerView: View {
             }
         }
 
+        // Add end of playback observer for auto-advance
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [self] _ in
+            print("🎵 Audio track finished - will auto-advance")
+            goToNextFile()
+        }
+
         // Start playback
         player?.play()
         isPlaying = true
@@ -465,6 +408,9 @@ struct AudioPlayerView: View {
             player?.removeTimeObserver(observer)
             timeObserver = nil
         }
+
+        // Remove end of playback observer
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
 
         player?.pause()
         player = nil
@@ -547,22 +493,30 @@ struct AudioPlayerView: View {
         }
 
         commandCenter.skipForwardCommand.addTarget { _ in
+            print("⏩ Lock screen: Skip forward 15 minutes")
             self.skipForward(minutes: 15)
+            self.updateNowPlayingInfo()
             return .success
         }
 
         commandCenter.skipBackwardCommand.addTarget { _ in
+            print("⏪ Lock screen: Skip backward 15 minutes")
             self.skipBackward(minutes: 15)
+            self.updateNowPlayingInfo()
             return .success
         }
 
         commandCenter.nextTrackCommand.addTarget { _ in
+            print("⏭️ AirPods double-tap: Skip forward 5 minutes")
             self.skipForward(minutes: 5)
+            self.updateNowPlayingInfo()
             return .success
         }
 
         commandCenter.previousTrackCommand.addTarget { _ in
+            print("⏮️ AirPods triple-tap: Skip backward 5 minutes")
             self.skipBackward(minutes: 5)
+            self.updateNowPlayingInfo()
             return .success
         }
 
@@ -685,6 +639,69 @@ struct AudioPlayerView: View {
             return String(format: "%d:%02d:%02d", hours, minutes, seconds)
         } else {
             return String(format: "%d:%02d", minutes, seconds)
+        }
+    }
+
+    // MARK: - View Components
+
+    @ViewBuilder
+    private func bookmarkChip(_ bookmark: VideoBookmark) -> some View {
+        Button(action: {
+            if longPressedBookmarkId == bookmark.id {
+                withAnimation {
+                    longPressedBookmarkId = nil
+                }
+            } else {
+                seek(to: bookmark.timestamp)
+            }
+        }) {
+            ZStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "heart.fill")
+                        .foregroundColor(.red)
+                        .font(.system(size: 11))
+                    Text(formatTimestamp(bookmark.timestamp))
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.9))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
+                    }
+                )
+
+                // Delete button overlay
+                if longPressedBookmarkId == bookmark.id {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundColor(.white)
+                        .background(
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 22, height: 22)
+                        )
+                        .offset(x: 24, y: -16)
+                        .onTapGesture {
+                            withAnimation {
+                                longPressedBookmarkId = nil
+                            }
+                            bookmarkManager.removeBookmark(bookmark)
+                            updateBookmarkState()
+                        }
+                }
+            }
+        }
+        .onLongPressGesture(minimumDuration: 0.5) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                longPressedBookmarkId = bookmark.id
+            }
         }
     }
 }

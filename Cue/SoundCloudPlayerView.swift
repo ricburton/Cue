@@ -2,7 +2,7 @@
 //  SoundCloudPlayerView.swift
 //  Cue
 //
-//  Audio player for SoundCloud tracks
+//  Refined audio player for SoundCloud tracks with Liquid Glass aesthetics
 //
 
 import SwiftUI
@@ -30,6 +30,7 @@ struct SoundCloudPlayerView: View {
     @State private var hideBookmarkControlsOnRestore = false
     @State private var isTrackFavorited = false
     @State private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @State private var trackFinished = false
 
     private var trackIdentifier: String {
         "soundcloud_\(track.id)"
@@ -48,7 +49,7 @@ struct SoundCloudPlayerView: View {
         guard let index = currentTrackIndex else { return false }
         return index < allTracks.count - 1
     }
-    
+
     // Helper to detect landscape orientation
     private func isLandscape(geometry: GeometryProxy) -> Bool {
         geometry.size.width > geometry.size.height
@@ -57,22 +58,24 @@ struct SoundCloudPlayerView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                // Background
+                // Background - deep dark base
                 Color.black.ignoresSafeArea()
 
+                // Blurred artwork or gradient background
                 if let artwork = artwork {
                     Image(uiImage: artwork)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .frame(width: geometry.size.width, height: geometry.size.height)
-                        .blur(radius: 50)
-                        .opacity(0.3)
+                        .blur(radius: 60)
+                        .opacity(0.35)
                         .ignoresSafeArea()
                 } else {
                     LinearGradient(
-                        gradient: Gradient(colors: [
-                            Color.orange.opacity(0.3),
-                            Color.black.opacity(0.8)
+                        gradient: Gradient(stops: [
+                            .init(color: Color.orange.opacity(0.25), location: 0),
+                            .init(color: Color.black.opacity(0.9), location: 0.6),
+                            .init(color: Color.black, location: 1)
                         ]),
                         startPoint: .top,
                         endPoint: .bottom
@@ -80,54 +83,46 @@ struct SoundCloudPlayerView: View {
                     .ignoresSafeArea()
                 }
 
+                // Subtle top gradient overlay for depth
+                VStack {
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.03), Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 200)
+                    Spacer()
+                }
+                .ignoresSafeArea()
+
                 // Content - conditional layout based on orientation
                 if isLandscape(geometry: geometry) {
                     // LANDSCAPE LAYOUT: HStack with artwork/widget on left, controls on right
                     HStack(spacing: 0) {
                         // Left side: Artwork and widget (65% width)
-                        VStack(spacing: 12) {
+                        VStack(spacing: 16) {
                             Spacer()
 
-                            // Artwork - smaller for landscape
-                            if let artwork = artwork {
-                                Image(uiImage: artwork)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                                    .frame(width: 140, height: 140)
-                                    .cornerRadius(12)
-                                    .shadow(color: .black.opacity(0.3), radius: 10, x: 0, y: 5)
-                            } else {
-                                RoundedRectangle(cornerRadius: 12)
-                                    .fill(
-                                        LinearGradient(
-                                            gradient: Gradient(colors: [
-                                                Color.orange.opacity(0.4),
-                                                Color.orange.opacity(0.2)
-                                            ]),
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                                    .frame(width: 140, height: 140)
-                            }
+                            // Artwork with refined shadow
+                            artworkView(size: 140)
 
                             // Track info - compact
-                            VStack(spacing: 4) {
+                            VStack(spacing: 6) {
                                 Text(track.title)
-                                    .font(.subheadline)
+                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
                                     .foregroundColor(.white)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(2)
                                     .frame(maxWidth: geometry.size.width * 0.60)
 
                                 Text(track.user?.username ?? "Unknown Artist")
-                                    .font(.caption)
-                                    .foregroundColor(.white.opacity(0.7))
+                                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.6))
                                     .lineLimit(1)
                             }
 
                             // SoundCloud Widget
-                            SoundCloudWidgetView(track: track, isPlaying: $isPlaying, currentTime: $currentTime)
+                            SoundCloudWidgetView(track: track, isPlaying: $isPlaying, currentTime: $currentTime, trackFinished: $trackFinished)
                                 .frame(width: geometry.size.width * 0.65, height: 166)
 
                             Spacer()
@@ -239,153 +234,114 @@ struct SoundCloudPlayerView: View {
                         .padding(.horizontal, 12)
                     }
                 } else {
-                    // PORTRAIT LAYOUT: Original VStack layout
-                    VStack(spacing: 16) {
-                    Spacer()
-
-                    // Artwork - square, centered
-                    if let artwork = artwork {
-                        Image(uiImage: artwork)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 200, height: 200)
-                            .cornerRadius(12)
-                            .shadow(color: .black.opacity(0.3), radius: 10, x: 0, y: 5)
-                    } else {
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(
-                                LinearGradient(
-                                    gradient: Gradient(colors: [
-                                        Color.orange.opacity(0.4),
-                                        Color.orange.opacity(0.2)
-                                    ]),
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 200, height: 200)
-                    }
-
-                    // Track info - constrained width
-                    VStack(spacing: 6) {
-                        Text(track.title)
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(3)
-                            .frame(maxWidth: geometry.size.width - 40)
-
-                        Text(track.user?.username ?? "Unknown Artist")
-                            .font(.subheadline)
-                            .foregroundColor(.white.opacity(0.7))
-                            .lineLimit(1)
-                    }
-
-                    // SoundCloud Widget - constrained to screen width
-                    SoundCloudWidgetView(track: track, isPlaying: $isPlaying, currentTime: $currentTime)
-                        .frame(width: geometry.size.width, height: 166)
-
-                    // Bookmark controls - hide on auto-restore
-                    if !hideBookmarkControlsOnRestore {
-                        BookmarkControls(
-                            videoIdentifier: trackIdentifier,
-                            currentTime: currentTime,
-                            isBookmarked: isBookmarked,
-                            hasNextBookmark: bookmarkManager.nextBookmark(videoIdentifier: trackIdentifier, afterTimestamp: currentTime) != nil,
-                            hasPreviousBookmark: bookmarkManager.previousBookmark(videoIdentifier: trackIdentifier, beforeTimestamp: currentTime) != nil,
-                            onToggleBookmark: {
-                                toggleBookmark()
-                            },
-                            onPreviousBookmark: {
-                                navigateToPreviousBookmark()
-                            },
-                            onNextBookmark: {
-                                navigateToNextBookmark()
-                            }
-                        )
-                        .padding(.horizontal, 20)
-                    }
-
-                    // Bookmarks list - show all bookmarks for this track
-                    if !bookmarkManager.bookmarks(for: trackIdentifier).isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(bookmarkManager.bookmarks(for: trackIdentifier)) { bookmark in
-                                    Button(action: {
-                                        if longPressedBookmarkId == bookmark.id {
-                                            // Cancel delete mode
-                                            withAnimation {
-                                                longPressedBookmarkId = nil
-                                            }
-                                        } else {
-                                            // Seek to bookmark
-                                            seekWidgetTo(bookmark.timestamp)
-                                        }
-                                    }) {
-                                        ZStack {
-                                            VStack(spacing: 4) {
-                                                Image(systemName: "heart.fill")
-                                                    .foregroundColor(.red)
-                                                    .font(.caption)
-                                                Text(formatTimestamp(bookmark.timestamp))
-                                                    .font(.caption2)
-                                                    .foregroundColor(.white)
-                                            }
-                                            .padding(8)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 8)
-                                                    .fill(.ultraThinMaterial)
-                                            )
-
-                                            // Delete button overlay
-                                            if longPressedBookmarkId == bookmark.id {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .font(.title2)
-                                                    .foregroundColor(.white)
-                                                    .background(
-                                                        Circle()
-                                                            .fill(Color.red)
-                                                            .frame(width: 28, height: 28)
-                                                    )
-                                                    .offset(x: 20, y: -20)
-                                                    .onTapGesture {
-                                                        withAnimation {
-                                                            longPressedBookmarkId = nil
-                                                        }
-                                                        bookmarkManager.removeBookmark(bookmark)
-                                                        updateBookmarkState()
-                                                    }
-                                            }
-                                        }
-                                    }
-                                    .onLongPressGesture(minimumDuration: 0.5) {
-                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                                            longPressedBookmarkId = bookmark.id
-                                        }
-                                    }
+                    // PORTRAIT LAYOUT: Refined VStack layout
+                    VStack(spacing: 20) {
+                        // Like button - top right
+                        HStack {
+                            Spacer()
+                            Button(action: {
+                                toggleLike()
+                            }) {
+                                HStack(spacing: 6) {
+                                    Text("Like")
+                                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                                    Image(systemName: isTrackFavorited ? "heart.fill" : "heart")
+                                        .font(.system(size: 14, weight: .medium))
                                 }
+                                .foregroundColor(isTrackFavorited ? .red : .white.opacity(0.8))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(.ultraThinMaterial)
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(
+                                                isTrackFavorited ? Color.red.opacity(0.5) : Color.white.opacity(0.2),
+                                                lineWidth: 0.5
+                                            )
+                                    }
+                                )
                             }
+                            .padding(.trailing, 16)
+                            .padding(.top, 8)
+                        }
+
+                        Spacer()
+
+                        // Artwork - centered with refined shadow
+                        artworkView(size: 220)
+
+                        // Track info - refined typography
+                        VStack(spacing: 8) {
+                            Text(track.title)
+                                .font(.system(size: 20, weight: .semibold, design: .rounded))
+                                .foregroundColor(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                                .frame(maxWidth: geometry.size.width - 48)
+
+                            Text(track.user?.username ?? "Unknown Artist")
+                                .font(.system(size: 15, weight: .medium, design: .rounded))
+                                .foregroundColor(.white.opacity(0.6))
+                                .lineLimit(1)
+                        }
+
+                        // SoundCloud Widget - constrained to screen width
+                        SoundCloudWidgetView(track: track, isPlaying: $isPlaying, currentTime: $currentTime, trackFinished: $trackFinished)
+                            .frame(width: geometry.size.width, height: 166)
+
+                        // Bookmark controls - hide on auto-restore
+                        if !hideBookmarkControlsOnRestore {
+                            BookmarkControls(
+                                videoIdentifier: trackIdentifier,
+                                currentTime: currentTime,
+                                isBookmarked: isBookmarked,
+                                hasNextBookmark: bookmarkManager.nextBookmark(videoIdentifier: trackIdentifier, afterTimestamp: currentTime) != nil,
+                                hasPreviousBookmark: bookmarkManager.previousBookmark(videoIdentifier: trackIdentifier, beforeTimestamp: currentTime) != nil,
+                                onToggleBookmark: {
+                                    toggleBookmark()
+                                },
+                                onPreviousBookmark: {
+                                    navigateToPreviousBookmark()
+                                },
+                                onNextBookmark: {
+                                    navigateToNextBookmark()
+                                }
+                            )
                             .padding(.horizontal, 20)
                         }
-                        .frame(height: 60)
-                    }
 
-                    // Playback controls
-                    AudioPlayerControls(
-                        isPlaying: isPlaying,
-                        onPlayPause: {
-                            togglePlayPause()
-                        },
-                        onSkipBackward: { minutes in
-                            skipBackward(minutes: minutes)
-                        },
-                        onSkipForward: { minutes in
-                            skipForward(minutes: minutes)
+                        // Bookmarks list - show all bookmarks with refined styling
+                        if !bookmarkManager.bookmarks(for: trackIdentifier).isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(bookmarkManager.bookmarks(for: trackIdentifier)) { bookmark in
+                                        bookmarkChip(bookmark)
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                            }
+                            .frame(height: 54)
                         }
-                    )
-                    .padding(.bottom, 20)
 
-                    Spacer()
+                        // Playback controls
+                        AudioPlayerControls(
+                            isPlaying: isPlaying,
+                            onPlayPause: {
+                                togglePlayPause()
+                            },
+                            onSkipBackward: { minutes in
+                                skipBackward(minutes: minutes)
+                            },
+                            onSkipForward: { minutes in
+                                skipForward(minutes: minutes)
+                            }
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
+
+                        Spacer()
                     }
                 }
             }
@@ -404,6 +360,7 @@ struct SoundCloudPlayerView: View {
             setupPlayer()
             loadArtwork()
             updateBookmarkState()
+            checkLikeStatus()
 
             // Check if we should restore from app termination
             if let state = PlaybackStateManager.shared.getLastPlaybackState(),
@@ -468,6 +425,11 @@ struct SoundCloudPlayerView: View {
             // Auto-save progress every 10 seconds
             if Int(newValue) % 10 == 0 && Int(newValue) != Int(oldValue) {
                 savePlaybackProgress()
+            }
+        }
+        .onChange(of: trackFinished) { _, finished in
+            if finished {
+                advanceToNextTrack()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
@@ -585,23 +547,31 @@ struct SoundCloudPlayerView: View {
         }
 
         commandCenter.skipForwardCommand.addTarget { _ in
+            print("⏩ Lock screen: Skip forward 15 minutes")
             self.skipForward(minutes: 15)
+            self.updateNowPlayingInfo()
             return .success
         }
 
         commandCenter.skipBackwardCommand.addTarget { _ in
+            print("⏪ Lock screen: Skip backward 15 minutes")
             self.skipBackward(minutes: 15)
+            self.updateNowPlayingInfo()
             return .success
         }
 
-        // Next/Previous buttons skip 5 minutes (for car, AirPods, remote)
+        // Next/Previous buttons skip 5 minutes (for car, AirPods double/triple tap, remote)
         commandCenter.nextTrackCommand.addTarget { _ in
+            print("⏭️ AirPods double-tap: Skip forward 5 minutes")
             self.skipForward(minutes: 5)
+            self.updateNowPlayingInfo()
             return .success
         }
 
         commandCenter.previousTrackCommand.addTarget { _ in
+            print("⏮️ AirPods triple-tap: Skip backward 5 minutes")
             self.skipBackward(minutes: 5)
+            self.updateNowPlayingInfo()
             return .success
         }
 
@@ -752,6 +722,57 @@ struct SoundCloudPlayerView: View {
         seekWidgetTo(bookmark.timestamp)
     }
 
+    // MARK: - Auto-Advance
+
+    private func advanceToNextTrack() {
+        guard hasNextTrack, let currentIndex = currentTrackIndex else {
+            print("📻 No next track - reached end of playlist")
+            trackFinished = false
+            return
+        }
+
+        let nextTrack = allTracks[currentIndex + 1]
+        print("📻 Auto-advancing to next track: \(nextTrack.title)")
+
+        // Reset state
+        trackFinished = false
+        currentTime = 0
+
+        // Notify parent to switch tracks
+        onTrackChange?(nextTrack)
+    }
+
+    // MARK: - Like/Unlike
+
+    private func toggleLike() {
+        Task {
+            do {
+                if isTrackFavorited {
+                    try await service.unlikeTrack(track.id)
+                    await MainActor.run {
+                        isTrackFavorited = false
+                    }
+                } else {
+                    try await service.likeTrack(track.id)
+                    await MainActor.run {
+                        isTrackFavorited = true
+                    }
+                }
+            } catch {
+                print("❌ Failed to toggle like: \(error)")
+            }
+        }
+    }
+
+    private func checkLikeStatus() {
+        Task {
+            let isLiked = await service.isTrackLiked(track.id)
+            await MainActor.run {
+                isTrackFavorited = isLiked
+            }
+        }
+    }
+
     // MARK: - Playback Progress
 
     private func savePlaybackProgress() {
@@ -781,6 +802,117 @@ struct SoundCloudPlayerView: View {
             return "\(max(1, minutes))m"
         }
     }
+
+    // MARK: - View Components
+
+    @ViewBuilder
+    private func artworkView(size: CGFloat) -> some View {
+        if let artwork = artwork {
+            Image(uiImage: artwork)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.3), Color.white.opacity(0.1)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.5
+                        )
+                )
+                .shadow(color: .black.opacity(0.4), radius: 20, x: 0, y: 10)
+                .shadow(color: .black.opacity(0.2), radius: 4, x: 0, y: 2)
+        } else {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: Color.orange.opacity(0.4), location: 0),
+                            .init(color: Color.orange.opacity(0.2), location: 0.5),
+                            .init(color: Color.orange.opacity(0.1), location: 1)
+                        ]),
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: size, height: size)
+                .overlay(
+                    Image(systemName: "music.note")
+                        .font(.system(size: size * 0.3, weight: .light))
+                        .foregroundColor(.white.opacity(0.4))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.3), radius: 16, x: 0, y: 8)
+        }
+    }
+
+    @ViewBuilder
+    private func bookmarkChip(_ bookmark: VideoBookmark) -> some View {
+        Button(action: {
+            if longPressedBookmarkId == bookmark.id {
+                withAnimation {
+                    longPressedBookmarkId = nil
+                }
+            } else {
+                seekWidgetTo(bookmark.timestamp)
+            }
+        }) {
+            ZStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "heart.fill")
+                        .foregroundColor(.red)
+                        .font(.system(size: 11))
+                    Text(formatTimestamp(bookmark.timestamp))
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.9))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
+                    }
+                )
+
+                // Delete button overlay
+                if longPressedBookmarkId == bookmark.id {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundColor(.white)
+                        .background(
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 22, height: 22)
+                        )
+                        .offset(x: 24, y: -16)
+                        .onTapGesture {
+                            withAnimation {
+                                longPressedBookmarkId = nil
+                            }
+                            bookmarkManager.removeBookmark(bookmark)
+                            updateBookmarkState()
+                        }
+                }
+            }
+        }
+        .onLongPressGesture(minimumDuration: 0.5) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                longPressedBookmarkId = bookmark.id
+            }
+        }
+    }
 }
 
 // MARK: - SoundCloud Widget WebView
@@ -788,6 +920,7 @@ struct SoundCloudWidgetView: UIViewRepresentable {
     let track: SoundCloudTrack
     @Binding var isPlaying: Bool
     @Binding var currentTime: Double
+    @Binding var trackFinished: Bool
     @State private var needsReload = false
 
     // Store reference to webView for seeking
@@ -797,7 +930,7 @@ struct SoundCloudWidgetView: UIViewRepresentable {
     static let holder = WebViewHolder()
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isPlaying: $isPlaying, currentTime: $currentTime, track: track)
+        Coordinator(isPlaying: $isPlaying, currentTime: $currentTime, trackFinished: $trackFinished, track: track)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -810,6 +943,7 @@ struct SoundCloudWidgetView: UIViewRepresentable {
         let contentController = WKUserContentController()
         contentController.add(context.coordinator, name: "positionUpdate")
         contentController.add(context.coordinator, name: "playStateUpdate")
+        contentController.add(context.coordinator, name: "trackFinished")
         configuration.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -836,13 +970,15 @@ struct SoundCloudWidgetView: UIViewRepresentable {
     class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         @Binding var isPlaying: Bool
         @Binding var currentTime: Double
+        @Binding var trackFinished: Bool
         let track: SoundCloudTrack
         var hasLoaded = false
         weak var webView: WKWebView?
 
-        init(isPlaying: Binding<Bool>, currentTime: Binding<Double>, track: SoundCloudTrack) {
+        init(isPlaying: Binding<Bool>, currentTime: Binding<Double>, trackFinished: Binding<Bool>, track: SoundCloudTrack) {
             _isPlaying = isPlaying
             _currentTime = currentTime
+            _trackFinished = trackFinished
             self.track = track
             super.init()
 
@@ -923,6 +1059,7 @@ struct SoundCloudWidgetView: UIViewRepresentable {
                     widget.bind(SC.Widget.Events.FINISH, function() {
                         console.log('Finished');
                         window.webkit.messageHandlers.playStateUpdate.postMessage(false);
+                        window.webkit.messageHandlers.trackFinished.postMessage(true);
                     });
                 </script>
             </body>
@@ -941,6 +1078,11 @@ struct SoundCloudWidgetView: UIViewRepresentable {
                 DispatchQueue.main.async {
                     self.isPlaying = playing
                     print("📻 Play state changed: \(playing ? "Playing" : "Paused")")
+                }
+            } else if message.name == "trackFinished" {
+                DispatchQueue.main.async {
+                    self.trackFinished = true
+                    print("📻 Track finished - will auto-advance")
                 }
             }
         }

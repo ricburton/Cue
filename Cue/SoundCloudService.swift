@@ -9,6 +9,14 @@ import Foundation
 import Combine
 import UIKit
 import Security
+import CryptoKit
+
+/// Result of token validation - distinguishes auth failures from network issues
+enum TokenValidationResult {
+    case valid           // Token is valid (200 response)
+    case invalid         // Token is expired/revoked (401 response)
+    case networkError    // Network issue - token might still be valid
+}
 
 class SoundCloudService: ObservableObject {
     static let shared = SoundCloudService()
@@ -21,12 +29,25 @@ class SoundCloudService: ObservableObject {
 
     @Published var isAuthenticated = false
     @Published var accessToken: String?
+    @Published var refreshToken: String?
+    @Published var tokenExpiry: Date?
 
     private let tokenKey = "soundcloud_access_token"
+    private let refreshTokenKey = "soundcloud_refresh_token"
+    private let tokenExpiryKey = "soundcloud_token_expiry"
     private let keychainService = "com.cue.soundcloud"
 
+    // PKCE state stored between authorization and token exchange
+    private var codeVerifier: String?
+
+    /// Check if token needs refresh (5 minutes before expiry)
+    var tokenNeedsRefresh: Bool {
+        guard let expiry = tokenExpiry else { return accessToken != nil } // If no expiry recorded but have token, assume needs refresh
+        return Date() > expiry.addingTimeInterval(-300) // 5 min buffer before expiry
+    }
+
     private init() {
-        loadAccessToken()
+        loadAllTokens()
 
         // Observe iCloud changes to sync token across devices
         NotificationCenter.default.addObserver(
@@ -61,7 +82,7 @@ class SoundCloudService: ObservableObject {
                     self.isAuthenticated = true
 
                     // Save to Keychain for persistence across builds
-                    self.saveToKeychain(token: iCloudToken)
+                    self.saveToKeychain(key: self.tokenKey, value: iCloudToken)
 
                     print("✅ SoundCloud: Token synced from iCloud successfully")
                 }
@@ -71,7 +92,7 @@ class SoundCloudService: ObservableObject {
                 print("☁️ SoundCloud: Token was removed in iCloud")
 
                 // Check if we have a valid local token before clearing
-                if let localToken = self.loadFromKeychain(), !localToken.isEmpty {
+                if let localToken = self.loadFromKeychain(key: self.tokenKey), !localToken.isEmpty {
                     print("⚠️ SoundCloud: Keeping local Keychain token despite iCloud being empty (protecting against sync issues)")
                     // Re-sync our local token back to iCloud
                     NSUbiquitousKeyValueStore.default.set(localToken, forKey: self.tokenKey)
@@ -95,37 +116,54 @@ class SoundCloudService: ObservableObject {
 
     // MARK: - Keychain Operations (persists across app reinstalls)
 
-    private func saveToKeychain(token: String) {
-        // Delete any existing token first
-        deleteFromKeychain()
+    private func deleteFromKeychain(key: String? = nil) {
+        let accountKey = key ?? tokenKey
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: accountKey
+        ]
 
-        guard let tokenData = token.data(using: .utf8) else {
-            print("❌ Keychain: Failed to convert token to data")
+        let status = SecItemDelete(query as CFDictionary)
+
+        if status == errSecSuccess || status == errSecItemNotFound {
+            print("✅ Keychain: Deleted \(accountKey)")
+        } else {
+            print("⚠️ Keychain: Delete status for \(accountKey): \(status)")
+        }
+    }
+
+    private func saveToKeychain(key: String, value: String) {
+        // Delete any existing value first
+        deleteFromKeychain(key: key)
+
+        guard let data = value.data(using: .utf8) else {
+            print("❌ Keychain: Failed to convert \(key) to data")
             return
         }
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: tokenKey,
-            kSecValueData as String: tokenData,
+            kSecAttrAccount as String: key,
+            kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
         ]
 
         let status = SecItemAdd(query as CFDictionary, nil)
 
         if status == errSecSuccess {
-            print("✅ Keychain: Token saved successfully")
+            print("✅ Keychain: Saved \(key)")
         } else {
-            print("❌ Keychain: Failed to save token, status: \(status)")
+            print("❌ Keychain: Failed to save \(key), status: \(status)")
         }
     }
 
-    private func loadFromKeychain() -> String? {
+    private func loadFromKeychain(key: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: tokenKey,
+            kSecAttrAccount as String: key,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -133,43 +171,130 @@ class SoundCloudService: ObservableObject {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
 
-        if status == errSecSuccess, let data = result as? Data, let token = String(data: data, encoding: .utf8) {
-            print("✅ Keychain: Token loaded successfully (length: \(token.count))")
-            return token
+        if status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) {
+            return value
         } else if status == errSecItemNotFound {
-            print("⚠️ Keychain: No token found")
+            print("⚠️ Keychain: No value found for \(key)")
         } else {
-            print("❌ Keychain: Failed to load token, status: \(status)")
+            print("❌ Keychain: Failed to load \(key), status: \(status)")
         }
 
         return nil
     }
 
-    private func deleteFromKeychain() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: tokenKey
-        ]
+    // MARK: - Token Persistence
 
-        let status = SecItemDelete(query as CFDictionary)
+    /// Save all tokens (access, refresh, expiry) to Keychain and iCloud
+    private func saveAllTokens(accessToken: String, refreshToken: String?, expiry: Date?) {
+        print("💾 SoundCloud: Saving all tokens...")
 
-        if status == errSecSuccess || status == errSecItemNotFound {
-            print("✅ Keychain: Token deleted")
+        // Save access token to Keychain
+        saveToKeychain(key: tokenKey, value: accessToken)
+
+        // Save refresh token to Keychain
+        if let refresh = refreshToken {
+            saveToKeychain(key: refreshTokenKey, value: refresh)
+            print("💾 SoundCloud: Refresh token saved to Keychain")
+        }
+
+        // Save token expiry to UserDefaults (not sensitive)
+        if let exp = expiry {
+            UserDefaults.standard.set(exp, forKey: tokenExpiryKey)
+            print("💾 SoundCloud: Token expiry saved: \(exp)")
+        }
+
+        // Save access token to iCloud for cross-device sync
+        NSUbiquitousKeyValueStore.default.set(accessToken, forKey: tokenKey)
+        NSUbiquitousKeyValueStore.default.synchronize()
+
+        print("✅ SoundCloud: All tokens saved successfully")
+    }
+
+    /// Load all tokens from storage on startup
+    private func loadAllTokens() {
+        print("🔍 SoundCloud: Loading all tokens from storage...")
+
+        // Try to load access token from Keychain first
+        if let keychainToken = loadFromKeychain(key: tokenKey), !keychainToken.isEmpty {
+            print("🔐 SoundCloud: Found access token in Keychain")
+            accessToken = keychainToken
+            isAuthenticated = true
+        } else if let iCloudToken = NSUbiquitousKeyValueStore.default.string(forKey: tokenKey), !iCloudToken.isEmpty {
+            // Try iCloud as fallback
+            print("☁️ SoundCloud: Found access token in iCloud")
+            accessToken = iCloudToken
+            isAuthenticated = true
+            // Save to Keychain for faster local access
+            saveToKeychain(key: tokenKey, value: iCloudToken)
+        }
+
+        // Load refresh token from Keychain
+        if let refresh = loadFromKeychain(key: refreshTokenKey), !refresh.isEmpty {
+            refreshToken = refresh
+            print("🔐 SoundCloud: Found refresh token in Keychain")
+        }
+
+        // Load token expiry from UserDefaults
+        if let expiry = UserDefaults.standard.object(forKey: tokenExpiryKey) as? Date {
+            tokenExpiry = expiry
+            print("🔐 SoundCloud: Token expiry loaded: \(expiry)")
+
+            // Check if token is already expired
+            if Date() > expiry {
+                print("⚠️ SoundCloud: Access token appears expired, will need refresh")
+            }
+        }
+
+        if isAuthenticated {
+            print("✅ SoundCloud: Authentication restored from storage")
         } else {
-            print("⚠️ Keychain: Delete status: \(status)")
+            print("⚠️ SoundCloud: No saved tokens found")
         }
     }
-    
+
+    // MARK: - PKCE (Proof Key for Code Exchange)
+
+    /// Generate cryptographically random code verifier for PKCE
+    private func generateCodeVerifier() -> String {
+        var buffer = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, buffer.count, &buffer)
+        return Data(buffer).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// Generate code challenge from verifier using SHA-256
+    private func generateCodeChallenge(from verifier: String) -> String {
+        let data = Data(verifier.utf8)
+        let hash = SHA256.hash(data: data)
+        return Data(hash).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
     // MARK: - Authentication
-    
+
     func getAuthorizationURL() -> URL? {
+        // Generate and store PKCE verifier
+        let verifier = generateCodeVerifier()
+        self.codeVerifier = verifier
+        let challenge = generateCodeChallenge(from: verifier)
+
+        // Generate state for CSRF protection
+        let state = UUID().uuidString
+
+        print("🔐 SoundCloud: Generated PKCE verifier (length: \(verifier.count)) and challenge")
+
         var components = URLComponents(string: "https://soundcloud.com/connect")
         components?.queryItems = [
             URLQueryItem(name: "client_id", value: clientID),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "scope", value: "non-expiring")
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state)
         ]
         return components?.url
     }
@@ -186,7 +311,14 @@ class SoundCloudService: ObservableObject {
     private func exchangeCodeForToken(code: String) async -> Bool {
         print("🔐 SoundCloud: Starting token exchange with code: \(String(code.prefix(10)))...")
 
-        guard let url = URL(string: "https://api.soundcloud.com/oauth2/token") else {
+        // Verify we have the PKCE code verifier from authorization
+        guard let verifier = codeVerifier else {
+            print("❌ SoundCloud: No PKCE code verifier available - authorization may have been interrupted")
+            return false
+        }
+
+        // CORRECT endpoint per SoundCloud OAuth 2.1 docs
+        guard let url = URL(string: "https://secure.soundcloud.com/oauth/token") else {
             print("❌ SoundCloud: Invalid token exchange URL")
             return false
         }
@@ -196,19 +328,21 @@ class SoundCloudService: ObservableObject {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 30
 
+        // Include PKCE code_verifier per OAuth 2.1 spec
         let parameters = [
+            "grant_type": "authorization_code",
             "client_id": clientID,
             "client_secret": clientSecret,
             "redirect_uri": redirectURI,
-            "grant_type": "authorization_code",
-            "code": code
+            "code": code,
+            "code_verifier": verifier
         ]
 
         let bodyString = parameters.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
         request.httpBody = bodyString.data(using: .utf8)
 
         print("🔐 SoundCloud: Token exchange request to: \(url)")
-        print("🔐 SoundCloud: Request body: \(bodyString)")
+        print("🔐 SoundCloud: Using PKCE verifier (length: \(verifier.count))")
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -224,19 +358,34 @@ class SoundCloudService: ObservableObject {
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 print("🔐 SoundCloud: Parsed JSON keys: \(json.keys)")
 
+                // Extract access_token, refresh_token, and expires_in
                 if let token = json["access_token"] as? String {
+                    let refresh = json["refresh_token"] as? String
+                    let expiresIn = json["expires_in"] as? Int ?? 3600 // Default to 1 hour if not provided
+
                     print("✅ SoundCloud: Successfully got access token")
+                    print("✅ SoundCloud: Refresh token present: \(refresh != nil)")
+                    print("✅ SoundCloud: Token expires in: \(expiresIn) seconds")
+
                     await MainActor.run {
                         self.accessToken = token
+                        self.refreshToken = refresh
+                        self.tokenExpiry = Date().addingTimeInterval(TimeInterval(expiresIn))
                         self.isAuthenticated = true
-                        self.saveAccessToken(token)
-                        print("✅ SoundCloud: Token saved and authenticated")
+                        self.saveAllTokens(accessToken: token, refreshToken: refresh, expiry: self.tokenExpiry)
+                        print("✅ SoundCloud: All tokens saved and authenticated")
                     }
+
+                    // Clear the code verifier after successful exchange
+                    self.codeVerifier = nil
                     return true
                 } else {
                     print("❌ SoundCloud: No access_token in response")
                     if let error = json["error"] as? String {
                         print("❌ SoundCloud: Error in response: \(error)")
+                    }
+                    if let errorDescription = json["error_description"] as? String {
+                        print("❌ SoundCloud: Error description: \(errorDescription)")
                     }
                 }
             } else {
@@ -248,110 +397,138 @@ class SoundCloudService: ObservableObject {
 
         return false
     }
+
+    /// Refresh the access token using the refresh token
+    func refreshAccessToken() async -> Bool {
+        guard let refresh = refreshToken else {
+            print("❌ SoundCloud: No refresh token available")
+            return false
+        }
+
+        print("🔄 SoundCloud: Refreshing access token...")
+
+        guard let url = URL(string: "https://secure.soundcloud.com/oauth/token") else {
+            return false
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+
+        let parameters = [
+            "grant_type": "refresh_token",
+            "client_id": clientID,
+            "client_secret": clientSecret,
+            "refresh_token": refresh
+        ]
+
+        let bodyString = parameters.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        request.httpBody = bodyString.data(using: .utf8)
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+
+            if let httpResponse = response as? HTTPURLResponse {
+                print("🔄 SoundCloud: Refresh response status: \(httpResponse.statusCode)")
+
+                if httpResponse.statusCode == 401 || httpResponse.statusCode == 400 {
+                    print("❌ SoundCloud: Refresh token is invalid or expired")
+                    return false
+                }
+            }
+
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                // IMPORTANT: Each refresh token can only be used ONCE
+                // SoundCloud returns a NEW refresh token with each refresh
+                if let newToken = json["access_token"] as? String {
+                    let newRefresh = json["refresh_token"] as? String
+                    let expiresIn = json["expires_in"] as? Int ?? 3600
+
+                    print("✅ SoundCloud: Token refreshed successfully")
+                    print("✅ SoundCloud: New refresh token received: \(newRefresh != nil)")
+
+                    await MainActor.run {
+                        self.accessToken = newToken
+                        // Update refresh token (it rotates with each use)
+                        if let newRefresh = newRefresh {
+                            self.refreshToken = newRefresh
+                        }
+                        self.tokenExpiry = Date().addingTimeInterval(TimeInterval(expiresIn))
+                        self.saveAllTokens(accessToken: newToken, refreshToken: self.refreshToken, expiry: self.tokenExpiry)
+                    }
+
+                    return true
+                } else {
+                    print("❌ SoundCloud: No access_token in refresh response")
+                    if let error = json["error"] as? String {
+                        print("❌ SoundCloud: Error: \(error)")
+                    }
+                }
+            }
+        } catch {
+            print("❌ SoundCloud: Token refresh failed: \(error)")
+        }
+
+        return false
+    }
+
+    /// Ensure we have a valid token before making API calls, refreshing if needed
+    func ensureValidToken() async -> Bool {
+        if accessToken == nil {
+            print("❌ SoundCloud: No access token available")
+            return false
+        }
+
+        if tokenNeedsRefresh {
+            print("🔄 SoundCloud: Token expiring soon or expired, refreshing...")
+            if refreshToken != nil {
+                return await refreshAccessToken()
+            } else {
+                print("⚠️ SoundCloud: No refresh token, cannot auto-refresh")
+                return true // Still try with current token
+            }
+        }
+
+        return true
+    }
     
     func logout() {
         accessToken = nil
+        refreshToken = nil
+        tokenExpiry = nil
         isAuthenticated = false
 
-        // Remove from all storage locations
-        deleteFromKeychain()
+        // Remove access token from all storage locations
+        deleteFromKeychain(key: tokenKey)
         UserDefaults.standard.removeObject(forKey: tokenKey)
         NSUbiquitousKeyValueStore.default.removeObject(forKey: tokenKey)
+
+        // Remove refresh token from Keychain
+        deleteFromKeychain(key: refreshTokenKey)
+
+        // Remove token expiry
+        UserDefaults.standard.removeObject(forKey: tokenExpiryKey)
+
         NSUbiquitousKeyValueStore.default.synchronize()
 
-        print("🗑️ SoundCloud: Cleared token from Keychain, local, and iCloud storage")
+        print("🗑️ SoundCloud: Cleared all tokens from Keychain, local, and iCloud storage")
     }
 
-    private func saveAccessToken(_ token: String) {
-        print("💾 SoundCloud: Saving access token to Keychain, local, AND iCloud storage")
-        print("💾 SoundCloud: Token length: \(token.count)")
-        print("💾 SoundCloud: Token prefix: \(String(token.prefix(20)))...")
-
-        // Save to Keychain (persists across app reinstalls/rebuilds)
-        saveToKeychain(token: token)
-
-        // Save to UserDefaults (local, fast access)
-        UserDefaults.standard.set(token, forKey: tokenKey)
-        UserDefaults.standard.synchronize()
-
-        // Save to iCloud (syncs across devices)
-        NSUbiquitousKeyValueStore.default.set(token, forKey: tokenKey)
-        NSUbiquitousKeyValueStore.default.synchronize()
-
-        print("✅ SoundCloud: Token saved to all storage locations")
-    }
-
-    private func loadAccessToken() {
-        print("🔍 SoundCloud: Loading access token from storage...")
-
-        // Try Keychain first (most reliable across builds/reinstalls)
-        if let keychainToken = loadFromKeychain(), !keychainToken.isEmpty {
-            print("🔐 SoundCloud: Found token in Keychain (length: \(keychainToken.count))")
-            print("🔐 SoundCloud: Token prefix: \(String(keychainToken.prefix(20)))...")
-
-            accessToken = keychainToken
-            isAuthenticated = true
-
-            // Sync to other storage locations
-            UserDefaults.standard.set(keychainToken, forKey: tokenKey)
-            NSUbiquitousKeyValueStore.default.set(keychainToken, forKey: tokenKey)
-            NSUbiquitousKeyValueStore.default.synchronize()
-
-            print("✅ SoundCloud: Authentication restored from Keychain")
-            return
-        }
-
-        // Try iCloud second (syncs across devices)
-        if let iCloudToken = NSUbiquitousKeyValueStore.default.string(forKey: tokenKey), !iCloudToken.isEmpty {
-            print("☁️ SoundCloud: Found token in iCloud storage (length: \(iCloudToken.count))")
-            print("☁️ SoundCloud: Token prefix: \(String(iCloudToken.prefix(20)))...")
-
-            accessToken = iCloudToken
-            isAuthenticated = true
-
-            // Save to Keychain and local storage
-            saveToKeychain(token: iCloudToken)
-            UserDefaults.standard.set(iCloudToken, forKey: tokenKey)
-            UserDefaults.standard.synchronize()
-
-            print("✅ SoundCloud: Authentication restored from iCloud")
-            return
-        }
-
-        // Fallback to local storage
-        if let localToken = UserDefaults.standard.string(forKey: tokenKey), !localToken.isEmpty {
-            print("💾 SoundCloud: Found token in local storage (length: \(localToken.count))")
-            print("💾 SoundCloud: Token prefix: \(String(localToken.prefix(20)))...")
-
-            accessToken = localToken
-            isAuthenticated = true
-
-            // Save to Keychain and sync to iCloud
-            saveToKeychain(token: localToken)
-            NSUbiquitousKeyValueStore.default.set(localToken, forKey: tokenKey)
-            NSUbiquitousKeyValueStore.default.synchronize()
-
-            print("✅ SoundCloud: Authentication restored from local storage")
-            return
-        }
-
-        print("⚠️ SoundCloud: No saved token found in any storage")
-    }
-    
     // MARK: - API Calls
 
-    /// Validates that the current token is still working
-    func validateToken() async -> Bool {
+    /// Validates that the current token is still working (returns detailed result)
+    func validateTokenWithResult() async -> TokenValidationResult {
         guard let token = accessToken, !token.isEmpty else {
             print("❌ SoundCloud: No token to validate")
-            return false
+            return .invalid
         }
 
         print("🔍 SoundCloud: Validating token...")
 
         // Make a simple API call to check if token is valid
         guard let url = URL(string: "https://api.soundcloud.com/me") else {
-            return false
+            return .networkError
         }
 
         var request = URLRequest(url: url)
@@ -364,23 +541,37 @@ class SoundCloudService: ObservableObject {
             if let httpResponse = response as? HTTPURLResponse {
                 if httpResponse.statusCode == 200 {
                     print("✅ SoundCloud: Token is valid")
-                    return true
+                    return .valid
                 } else if httpResponse.statusCode == 401 {
                     print("❌ SoundCloud: Token is invalid (401)")
-                    return false
+                    return .invalid
                 } else {
                     print("⚠️ SoundCloud: Token validation returned status \(httpResponse.statusCode)")
-                    // Treat other errors as potentially valid (network issues, etc.)
-                    return true
+                    // Treat other HTTP errors as network issues (token might still be valid)
+                    return .networkError
                 }
             }
         } catch {
             print("⚠️ SoundCloud: Token validation failed with error: \(error.localizedDescription)")
-            // Don't invalidate on network errors
-            return true
+            // Network error - don't assume token is invalid
+            return .networkError
         }
 
-        return false
+        return .networkError
+    }
+
+    /// Validates that the current token is still working (simple bool for backward compatibility)
+    func validateToken() async -> Bool {
+        let result = await validateTokenWithResult()
+        switch result {
+        case .valid:
+            return true
+        case .invalid:
+            return false
+        case .networkError:
+            // On network error, assume token is still valid (don't force re-auth)
+            return true
+        }
     }
 
     func fetchAllTracks() async throws -> [SoundCloudTrack] {
@@ -464,6 +655,12 @@ class SoundCloudService: ObservableObject {
     }
 
     func fetchLikes() async throws -> [SoundCloudTrack] {
+        // Ensure we have a valid token (auto-refresh if needed)
+        guard await ensureValidToken() else {
+            print("❌ SoundCloud: Failed to ensure valid token")
+            throw SoundCloudError.notAuthenticated
+        }
+
         guard let token = accessToken else {
             print("❌ SoundCloud: Not authenticated - no access token")
             throw SoundCloudError.notAuthenticated
@@ -472,140 +669,267 @@ class SoundCloudService: ObservableObject {
         print("🔑 SoundCloud: Using token: \(String(token.prefix(10)))...")
         print("🔑 SoundCloud: Token length: \(token.count)")
 
-        guard var components = URLComponents(string: "https://api.soundcloud.com/me/likes/tracks") else {
-            print("❌ SoundCloud: Invalid URL")
+        var allLikedTracks: [SoundCloudTrack] = []
+        var nextHref: String? = "https://api.soundcloud.com/me/likes/tracks?limit=200&access=playable"
+        var pageCount = 0
+
+        // Paginate through all liked tracks
+        while let urlString = nextHref {
+            pageCount += 1
+            print("🔍 SoundCloud: Fetching likes page \(pageCount) from \(urlString)")
+
+            guard let url = URL(string: urlString) else {
+                print("❌ SoundCloud: Invalid URL: \(urlString)")
+                break
+            }
+
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 60
+            request.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+
+                if let httpResponse = response as? HTTPURLResponse {
+                    print("📡 SoundCloud: Page \(pageCount) status: \(httpResponse.statusCode)")
+
+                    if let responseString = String(data: data, encoding: .utf8) {
+                        print("📡 SoundCloud: Response body (first 500 chars): \(String(responseString.prefix(500)))")
+                    }
+
+                    if httpResponse.statusCode == 401 {
+                        print("❌ SoundCloud: Unauthorized (401) - token may be invalid or expired")
+                        throw SoundCloudError.notAuthenticated
+                    } else if httpResponse.statusCode != 200 {
+                        if let responseString = String(data: data, encoding: .utf8) {
+                            print("❌ SoundCloud: Error response: \(responseString)")
+                        }
+                        throw SoundCloudError.networkError
+                    }
+                }
+
+                // Try to parse as wrapper type first (collection + next_href)
+                // If that fails, try as direct array
+                var tracks: [SoundCloudTrack] = []
+                var nextPageHref: String? = nil
+
+                // First, try parsing as the likes response wrapper
+                if let likesResponse = try? JSONDecoder().decode(SoundCloudLikesResponse.self, from: data) {
+                    tracks = likesResponse.collection.compactMap { $0.track }
+                    nextPageHref = likesResponse.nextHref
+                    print("✅ SoundCloud: Parsed as collection wrapper")
+                }
+                // If that fails, try parsing as a direct array of tracks
+                else if let directTracks = try? JSONDecoder().decode([SoundCloudTrack].self, from: data) {
+                    tracks = directTracks
+                    nextPageHref = nil // No pagination with direct array
+                    print("✅ SoundCloud: Parsed as direct track array")
+                }
+                // Try parsing with a generic structure to find collection
+                else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let collection = json["collection"] as? [[String: Any]] {
+                        // It's a collection but maybe the track structure is different
+                        print("📋 SoundCloud: Found collection with \(collection.count) items")
+
+                        // Try to decode each track individually
+                        for item in collection {
+                            // Check if this is a like wrapper (has "track" key) or direct track
+                            let trackData: Data
+                            if let trackDict = item["track"] as? [String: Any] {
+                                trackData = try JSONSerialization.data(withJSONObject: trackDict)
+                            } else {
+                                trackData = try JSONSerialization.data(withJSONObject: item)
+                            }
+
+                            if let track = try? JSONDecoder().decode(SoundCloudTrack.self, from: trackData) {
+                                tracks.append(track)
+                            }
+                        }
+
+                        nextPageHref = json["next_href"] as? String
+                        print("✅ SoundCloud: Manually parsed \(tracks.count) tracks")
+                    } else {
+                        print("❌ SoundCloud: JSON doesn't have collection key")
+                        print("❌ SoundCloud: Keys found: \(json.keys)")
+                        throw SoundCloudError.networkError
+                    }
+                }
+                else {
+                    print("❌ SoundCloud: Could not parse response in any format")
+                    throw SoundCloudError.networkError
+                }
+
+                allLikedTracks.append(contentsOf: tracks)
+                print("✅ SoundCloud: Page \(pageCount) fetched \(tracks.count) tracks (total: \(allLikedTracks.count))")
+
+                // Move to next page
+                nextHref = nextPageHref
+
+            } catch let decodingError as DecodingError {
+                print("❌ SoundCloud: Decoding error: \(decodingError)")
+
+                switch decodingError {
+                case .keyNotFound(let key, let context):
+                    print("❌ SoundCloud: Key '\(key.stringValue)' not found at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
+                case .typeMismatch(let type, let context):
+                    print("❌ SoundCloud: Type mismatch for \(type) at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
+                case .valueNotFound(let type, let context):
+                    print("❌ SoundCloud: Value of type \(type) not found at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
+                case .dataCorrupted(let context):
+                    print("❌ SoundCloud: Data corrupted at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
+                @unknown default:
+                    print("❌ SoundCloud: Unknown decoding error")
+                }
+
+                throw SoundCloudError.networkError
+
+            } catch let urlError as URLError {
+                print("❌ SoundCloud: URLError: \(urlError.localizedDescription)")
+
+                switch urlError.code {
+                case .cancelled:
+                    throw SoundCloudError.requestCancelled
+                case .timedOut:
+                    throw SoundCloudError.timeout
+                case .notConnectedToInternet:
+                    throw SoundCloudError.noInternet
+                default:
+                    throw SoundCloudError.networkError
+                }
+            } catch {
+                print("❌ SoundCloud: Unexpected error: \(error)")
+                throw SoundCloudError.networkError
+            }
+        }
+
+        print("✅ SoundCloud: Fetched \(allLikedTracks.count) total liked tracks from \(pageCount) pages")
+
+        // Log access levels for debugging
+        let accessCounts = allLikedTracks.reduce(into: [:]) { counts, track in
+            counts[track.access ?? "nil", default: 0] += 1
+        }
+        print("✅ SoundCloud: Access levels: \(accessCounts)")
+
+        // Log durations for debugging
+        if !allLikedTracks.isEmpty {
+            let durations = allLikedTracks.prefix(5).map { "\($0.title): \(Int($0.durationInSeconds))s (access: \($0.access ?? "nil"))" }
+            print("✅ SoundCloud: Sample tracks: \(durations.joined(separator: ", "))")
+        }
+
+        // Filter to tracks 1 hour or longer (3600 seconds) AND streamable
+        let longTracks = allLikedTracks.filter { track in
+            let isLongEnough = track.durationInSeconds >= 3600
+            let isStreamable = track.isStreamable
+            return isLongEnough && isStreamable
+        }
+        print("✅ SoundCloud: Filtered to \(longTracks.count) streamable tracks over 1 hour (from \(allLikedTracks.count) total)")
+
+        return longTracks
+    }
+
+    /// Fetch popular/trending tracks this week (DJ mixes over 1 hour)
+    /// Uses a single optimized API request to minimize rate limiting
+    func fetchPopularThisWeek() async throws -> [SoundCloudTrack] {
+        // Ensure we have a valid token (auto-refresh if needed)
+        guard await ensureValidToken() else {
+            print("❌ SoundCloud: Failed to ensure valid token")
+            throw SoundCloudError.notAuthenticated
+        }
+
+        guard let token = accessToken else {
+            print("❌ SoundCloud: Not authenticated - no access token")
+            throw SoundCloudError.notAuthenticated
+        }
+
+        print("🔥 SoundCloud: Fetching popular tracks this week...")
+
+        // Use a single broad query to minimize API requests
+        // SoundCloud's search is flexible - one good query is better than many
+        let query = "DJ mix set"
+        guard let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             throw SoundCloudError.invalidURL
         }
 
-        // Filter for playable tracks only and request more tracks
-        components.queryItems = [
-            URLQueryItem(name: "limit", value: "200"), // Get more tracks since we're filtering
-            URLQueryItem(name: "access", value: "playable") // Only get streamable tracks
-        ]
+        // Simple search URL - duration filtering done client-side for reliability
+        // SoundCloud API duration filters can be unreliable
+        let urlString = "https://api.soundcloud.com/tracks?q=\(encodedQuery)&limit=100&access=playable"
 
-        guard let url = components.url else {
-            print("❌ SoundCloud: Failed to build URL")
+        guard let url = URL(string: urlString) else {
+            print("⚠️ SoundCloud: Invalid search URL")
             throw SoundCloudError.invalidURL
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 60 // Increased from 30 to 60 seconds
-        // Use Authorization header with OAuth prefix (required by SoundCloud API)
+        request.timeoutInterval = 30
         request.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        print("🔍 SoundCloud: Fetching likes from \(url)")
-        print("🔍 SoundCloud: Request headers: \(request.allHTTPHeaderFields ?? [:])")
-        print("🔍 SoundCloud: Using Authorization header with 60s timeout")
 
-        var responseData: Data?
+        var allTracks: [SoundCloudTrack] = []
+
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            responseData = data
 
-            // Debug response
             if let httpResponse = response as? HTTPURLResponse {
-                print("📡 SoundCloud: Response status code: \(httpResponse.statusCode)")
-                print("📡 SoundCloud: Response headers: \(httpResponse.allHeaderFields)")
-
-                if let responseString = String(data: data, encoding: .utf8) {
-                    print("📡 SoundCloud: Response body (first 500 chars): \(String(responseString.prefix(500)))")
-                }
+                print("📡 SoundCloud: Popular search status: \(httpResponse.statusCode)")
 
                 if httpResponse.statusCode == 401 {
-                    print("❌ SoundCloud: Unauthorized (401) - token may be invalid or expired")
-                    if let responseString = String(data: data, encoding: .utf8) {
-                        print("❌ SoundCloud: Error response: \(responseString)")
-                    }
-
-                    // DON'T automatically logout - let the user manually re-authenticate
-                    // This prevents losing the token on transient network errors
-                    print("⚠️ SoundCloud: 401 received but NOT logging out automatically - user can manually reconnect if needed")
-
                     throw SoundCloudError.notAuthenticated
                 } else if httpResponse.statusCode != 200 {
-                    if let responseString = String(data: data, encoding: .utf8) {
-                        print("❌ SoundCloud: Error response: \(responseString)")
-                    }
                     throw SoundCloudError.networkError
                 }
             }
 
-            // Parse the response - it's an array of tracks directly
-            let allLikedTracks = try JSONDecoder().decode([SoundCloudTrack].self, from: data)
-            print("✅ SoundCloud: Fetched \(allLikedTracks.count) tracks directly from API")
-
-            // Log access levels for debugging
-            let accessCounts = allLikedTracks.reduce(into: [:]) { counts, track in
-                counts[track.access ?? "nil", default: 0] += 1
-            }
-            print("✅ SoundCloud: Access levels: \(accessCounts)")
-
-            // Log durations for debugging
-            if !allLikedTracks.isEmpty {
-                let durations = allLikedTracks.prefix(5).map { "\($0.title): \(Int($0.durationInSeconds))s (access: \($0.access ?? "nil"))" }
-                print("✅ SoundCloud: Sample tracks: \(durations.joined(separator: ", "))")
+            // Try to parse with collection wrapper first
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let collection = json["collection"] as? [[String: Any]] {
+                let collectionData = try JSONSerialization.data(withJSONObject: collection)
+                let tracks = try JSONDecoder().decode([SoundCloudTrack].self, from: collectionData)
+                allTracks = tracks
+                print("✅ SoundCloud: Found \(tracks.count) tracks from search")
+            } else {
+                // Try direct array
+                let tracks = try JSONDecoder().decode([SoundCloudTrack].self, from: data)
+                allTracks = tracks
+                print("✅ SoundCloud: Found \(tracks.count) tracks from search")
             }
 
-            // Filter to tracks 1 hour or longer (3600 seconds) AND streamable
-            let longTracks = allLikedTracks.filter { track in
-                let isLongEnough = track.durationInSeconds >= 3600
-                let isStreamable = track.isStreamable
-                return isLongEnough && isStreamable
-            }
-            print("✅ SoundCloud: Filtered to \(longTracks.count) streamable tracks over 1 hour (from \(allLikedTracks.count) total)")
-
-            return longTracks
-
-        } catch let decodingError as DecodingError {
-            print("❌ SoundCloud: Decoding error: \(decodingError)")
-
-            // Detailed decoding error info
-            switch decodingError {
-            case .keyNotFound(let key, let context):
-                print("❌ SoundCloud: Key '\(key.stringValue)' not found at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
-                print("❌ SoundCloud: Context: \(context.debugDescription)")
-            case .typeMismatch(let type, let context):
-                print("❌ SoundCloud: Type mismatch for \(type) at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
-                print("❌ SoundCloud: Context: \(context.debugDescription)")
-            case .valueNotFound(let type, let context):
-                print("❌ SoundCloud: Value of type \(type) not found at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
-            case .dataCorrupted(let context):
-                print("❌ SoundCloud: Data corrupted at: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))")
-            @unknown default:
-                print("❌ SoundCloud: Unknown decoding error")
-            }
-
-            // Also print first 1000 chars of response for debugging
-            if let data = responseData, let responseString = String(data: data, encoding: .utf8) {
-                print("📡 SoundCloud: Response preview: \(String(responseString.prefix(1000)))")
-            }
-
-            throw SoundCloudError.networkError
         } catch let urlError as URLError {
             print("❌ SoundCloud: URLError: \(urlError.localizedDescription)")
-            print("❌ SoundCloud: URLError code: \(urlError.code)")
-
-            // Specific error handling for common cases
             switch urlError.code {
             case .cancelled:
-                print("⚠️ SoundCloud: Request was cancelled")
                 throw SoundCloudError.requestCancelled
             case .timedOut:
-                print("❌ SoundCloud: Request timed out")
                 throw SoundCloudError.timeout
             case .notConnectedToInternet:
-                print("❌ SoundCloud: No internet connection")
                 throw SoundCloudError.noInternet
             default:
                 throw SoundCloudError.networkError
             }
         } catch {
-            print("❌ SoundCloud: Unexpected error: \(error)")
-            throw SoundCloudError.networkError
+            print("⚠️ SoundCloud: Error searching: \(error.localizedDescription)")
+            throw error
         }
+
+        // Filter client-side for 1hr+ streamable tracks
+        let filteredTracks = allTracks.filter { track in
+            track.durationInSeconds >= 3600 && track.isStreamable
+        }
+
+        // Sort by playback count (most popular first)
+        let sortedTracks = filteredTracks.sorted { ($0.playbackCount ?? 0) > ($1.playbackCount ?? 0) }
+
+        print("✅ SoundCloud: Found \(sortedTracks.count) popular tracks (1hr+) from \(allTracks.count) total")
+        return sortedTracks
     }
 
     func fetchPlaylistTracks() async throws -> [SoundCloudTrack] {
+        // Ensure we have a valid token (auto-refresh if needed)
+        guard await ensureValidToken() else {
+            print("❌ SoundCloud: Failed to ensure valid token")
+            throw SoundCloudError.notAuthenticated
+        }
+
         guard let token = accessToken else {
             print("❌ SoundCloud: Not authenticated - no access token")
             throw SoundCloudError.notAuthenticated
@@ -990,14 +1314,142 @@ class SoundCloudService: ObservableObject {
               let token = accessToken else {
             return nil
         }
-        
+
         var components = URLComponents(string: streamURL)
         components?.queryItems = [
             URLQueryItem(name: "client_id", value: clientID),
             URLQueryItem(name: "oauth_token", value: token)
         ]
-        
+
         return components?.url
+    }
+
+    // MARK: - Like/Unlike Track
+
+    /// Like a track on SoundCloud
+    func likeTrack(_ trackId: Int) async throws {
+        guard await ensureValidToken() else {
+            print("❌ SoundCloud: Failed to ensure valid token for liking")
+            throw SoundCloudError.notAuthenticated
+        }
+
+        guard let token = accessToken else {
+            throw SoundCloudError.notAuthenticated
+        }
+
+        let urlString = "https://api.soundcloud.com/me/favorites/\(trackId)"
+        guard let url = URL(string: urlString) else {
+            throw SoundCloudError.invalidURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 30
+        request.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+
+            if let httpResponse = response as? HTTPURLResponse {
+                if httpResponse.statusCode == 200 || httpResponse.statusCode == 201 {
+                    print("✅ SoundCloud: Liked track \(trackId)")
+                } else if httpResponse.statusCode == 401 {
+                    throw SoundCloudError.notAuthenticated
+                } else {
+                    print("❌ SoundCloud: Like failed with status \(httpResponse.statusCode)")
+                    throw SoundCloudError.networkError
+                }
+            }
+        } catch let urlError as URLError {
+            switch urlError.code {
+            case .cancelled:
+                throw SoundCloudError.requestCancelled
+            case .timedOut:
+                throw SoundCloudError.timeout
+            case .notConnectedToInternet:
+                throw SoundCloudError.noInternet
+            default:
+                throw SoundCloudError.networkError
+            }
+        }
+    }
+
+    /// Unlike a track on SoundCloud
+    func unlikeTrack(_ trackId: Int) async throws {
+        guard await ensureValidToken() else {
+            print("❌ SoundCloud: Failed to ensure valid token for unliking")
+            throw SoundCloudError.notAuthenticated
+        }
+
+        guard let token = accessToken else {
+            throw SoundCloudError.notAuthenticated
+        }
+
+        let urlString = "https://api.soundcloud.com/me/favorites/\(trackId)"
+        guard let url = URL(string: urlString) else {
+            throw SoundCloudError.invalidURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 30
+        request.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+
+            if let httpResponse = response as? HTTPURLResponse {
+                if httpResponse.statusCode == 200 || httpResponse.statusCode == 204 {
+                    print("✅ SoundCloud: Unliked track \(trackId)")
+                } else if httpResponse.statusCode == 401 {
+                    throw SoundCloudError.notAuthenticated
+                } else {
+                    print("❌ SoundCloud: Unlike failed with status \(httpResponse.statusCode)")
+                    throw SoundCloudError.networkError
+                }
+            }
+        } catch let urlError as URLError {
+            switch urlError.code {
+            case .cancelled:
+                throw SoundCloudError.requestCancelled
+            case .timedOut:
+                throw SoundCloudError.timeout
+            case .notConnectedToInternet:
+                throw SoundCloudError.noInternet
+            default:
+                throw SoundCloudError.networkError
+            }
+        }
+    }
+
+    /// Check if a track is liked by the user
+    func isTrackLiked(_ trackId: Int) async -> Bool {
+        guard let token = accessToken else {
+            return false
+        }
+
+        let urlString = "https://api.soundcloud.com/me/favorites/\(trackId)"
+        guard let url = URL(string: urlString) else {
+            return false
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+        request.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+
+            if let httpResponse = response as? HTTPURLResponse {
+                // 200 = liked, 404 = not liked
+                return httpResponse.statusCode == 200
+            }
+        } catch {
+            print("⚠️ SoundCloud: Error checking like status: \(error)")
+        }
+
+        return false
     }
 }
 

@@ -213,28 +213,43 @@ class VideoPlayerViewModel: ObservableObject {
 
             // Thumbnails are now generated on-demand when displayed
 
-            // STEP 2: Generate previews in background with heavy throttling
-            // Only generate one preview at a time to avoid overwhelming the system
+            // STEP 2: Generate previews in background with parallel processing
+            // Generate 2 previews at a time for faster completion
             Task(priority: .background) {
-                for identifier in identifiers {
-                    // Check if preview already exists (access on main actor)
-                    let hasPreview = await MainActor.run {
-                        VideoPreviewCache.shared.hasPreview(for: identifier)
-                    }
-                    if !hasPreview {
-                        // Generate preview in background, but wait for each to complete
-                        // This prevents overwhelming the system during initial load
-                        await withCheckedContinuation { continuation in
-                            Task { @MainActor in
-                                VideoPreviewCache.shared.generatePreview(for: identifier) { _ in
-                                    continuation.resume()
+                let identifiersNeedingPreviews = identifiers.filter { identifier in
+                    !VideoPreviewCache.shared.hasPreview(for: identifier)
+                }
+
+                print("📹 Preview: Need to generate \(identifiersNeedingPreviews.count) previews")
+
+                await withTaskGroup(of: Void.self) { group in
+                    var activeCount = 0
+                    let maxConcurrent = 2
+
+                    for identifier in identifiersNeedingPreviews {
+                        // Wait if we have max concurrent tasks running
+                        if activeCount >= maxConcurrent {
+                            await group.next()
+                            activeCount -= 1
+                        }
+
+                        group.addTask {
+                            await withCheckedContinuation { continuation in
+                                Task { @MainActor in
+                                    VideoPreviewCache.shared.generatePreview(for: identifier) { _ in
+                                        continuation.resume()
+                                    }
                                 }
                             }
                         }
-                        // Small delay between previews to further reduce system load
-                        try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
+                        activeCount += 1
                     }
+
+                    // Wait for remaining tasks
+                    await group.waitForAll()
                 }
+
+                print("📹 Preview: All previews generated")
             }
         }
     }

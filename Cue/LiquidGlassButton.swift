@@ -2,7 +2,7 @@
 //  LiquidGlassButton.swift
 //  Cue
 //
-//  Reusable liquid glass button component
+//  Refined liquid glass button with modern iOS aesthetics
 //
 
 import SwiftUI
@@ -18,6 +18,8 @@ struct LiquidGlassButton: View {
     let isFullWidth: Bool
     let isSquare: Bool
     let buttonColor: Color?
+
+    @State private var isPressed = false
 
     init(
         action: @escaping () -> Void,
@@ -49,14 +51,23 @@ struct LiquidGlassButton: View {
                 .frame(maxWidth: isFullWidth ? .infinity : nil)
                 .frame(width: frameWidth, height: frameHeight)
                 .background(glassBackground)
-                .shadow(color: Color.black.opacity(isPrimary ? 0.25 : 0.2), radius: isPrimary ? 12 : 10, x: 0, y: isPrimary ? 4 : 3)
-                .shadow(color: Color.black.opacity(isPrimary ? 0.1 : 0.08), radius: isPrimary ? 4 : 3, x: 0, y: isPrimary ? 2 : 1)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .shadow(color: Color.black.opacity(isPrimary ? 0.35 : 0.25), radius: isPrimary ? 16 : 12, x: 0, y: isPrimary ? 6 : 4)
+                .shadow(color: Color.white.opacity(0.05), radius: 1, x: 0, y: -1)
+                .scaleEffect(isPressed ? 0.96 : 1.0)
+                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isPressed)
         }
+        .buttonStyle(PlainButtonStyle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in isPressed = true }
+                .onEnded { _ in isPressed = false }
+        )
     }
 
     private var frameWidth: CGFloat? {
         if isFullWidth {
-            return nil // maxWidth will handle this
+            return nil
         } else if isSquare {
             return size
         } else if isCompact {
@@ -73,31 +84,28 @@ struct LiquidGlassButton: View {
     @ViewBuilder
     private var content: some View {
         if let icon = icon, let text = text {
-            // Icon + Text layout
-            VStack(spacing: 2) {
+            VStack(spacing: 1) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(iconGradient)
                 Text(text)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.95))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.9))
             }
         } else if let icon = icon {
-            // Icon only
             Image(systemName: icon)
-                .font(.system(size: isPrimary ? 28 : 22, weight: .semibold))
+                .font(.system(size: isPrimary ? 26 : 20, weight: .medium))
                 .foregroundStyle(iconGradient)
         } else if let text = text {
-            // Text only
             Text(text)
-                .font(.system(size: isPrimary ? 20 : 16, weight: .semibold))
+                .font(.system(size: isPrimary ? 18 : 14, weight: .semibold, design: .rounded))
                 .foregroundStyle(iconGradient)
         }
     }
 
     private var iconGradient: LinearGradient {
         LinearGradient(
-            gradient: Gradient(colors: [.white, .white.opacity(0.9)]),
+            gradient: Gradient(colors: [.white, .white.opacity(0.85)]),
             startPoint: .top,
             endPoint: .bottom
         )
@@ -106,42 +114,56 @@ struct LiquidGlassButton: View {
     @ViewBuilder
     private var glassBackground: some View {
         if let color = buttonColor {
-            // Solid color background
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(color)
-        } else {
-            // Glass effect background
             ZStack {
-                // Base glass layer with blur
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.ultraThinMaterial)
+                    .fill(color)
 
-                // Subtle inner glow
+                // Subtle highlight on colored buttons
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(
                         LinearGradient(
                             gradient: Gradient(colors: [
-                                Color.white.opacity(isPrimary ? 0.15 : 0.12),
-                                Color.white.opacity(isPrimary ? 0.05 : 0.04)
+                                Color.white.opacity(0.2),
+                                Color.clear
+                            ]),
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+            }
+        } else {
+            ZStack {
+                // Deep glass layer
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.ultraThinMaterial)
+
+                // Inner highlight gradient for depth
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            gradient: Gradient(stops: [
+                                .init(color: Color.white.opacity(isPrimary ? 0.18 : 0.14), location: 0),
+                                .init(color: Color.white.opacity(isPrimary ? 0.08 : 0.06), location: 0.5),
+                                .init(color: Color.white.opacity(isPrimary ? 0.02 : 0.01), location: 1)
                             ]),
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
 
-                // Border gradient
+                // Refined border with multi-stop gradient
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            gradient: Gradient(colors: [
-                                Color.white.opacity(isPrimary ? 0.4 : 0.35),
-                                Color.white.opacity(isPrimary ? 0.1 : 0.08),
-                                Color.white.opacity(isPrimary ? 0.05 : 0.04)
+                            gradient: Gradient(stops: [
+                                .init(color: Color.white.opacity(isPrimary ? 0.5 : 0.4), location: 0),
+                                .init(color: Color.white.opacity(isPrimary ? 0.15 : 0.1), location: 0.5),
+                                .init(color: Color.white.opacity(isPrimary ? 0.05 : 0.03), location: 1)
                             ]),
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.5
+                        lineWidth: isPrimary ? 1.0 : 0.75
                     )
             }
         }

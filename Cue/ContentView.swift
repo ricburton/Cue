@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var selectedTab = 0 // 0 = SoundCloud, 1 = YouTube, 2 = Videos, 3 = Audio
     @State private var shouldRestorePlayback = false
     @State private var restoredState: PlaybackState?
+    @State private var isVideoTabInitialized = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -72,7 +73,9 @@ struct ContentView: View {
             restoreLastPlaybackState()
         }
         .onChange(of: selectedTab) { _, newValue in
-            if newValue == 1 {
+            print("📱 ContentView: Tab changed to \(newValue)")
+            if newValue == 2 {
+                print("📱 ContentView: Videos tab selected, initializing...")
                 isVideoTabInitialized = true
             }
         }
@@ -94,6 +97,9 @@ struct ContentView: View {
             selectedTab = 1
         case .video:
             selectedTab = 2
+            // Initialize video tab immediately when restoring to it
+            // (onChange won't fire if initial value is already 2)
+            isVideoTabInitialized = true
         case .audioFile:
             selectedTab = 3
         }

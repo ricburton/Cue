@@ -128,45 +128,23 @@ final class ThumbnailContainerView: UIView {
         }
     }
 
-    func showStaticThumbnail(_ thumbnail: UIImage) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-
-        if staticImageLayer == nil {
-            let imageLayer = CALayer()
-            imageLayer.contentsGravity = .resizeAspectFill
-            imageLayer.masksToBounds = true
-            staticImageLayer = imageLayer
-            playerLayer.addSublayer(imageLayer)
-        }
-
-        staticImageLayer?.frame = bounds
-        staticImageLayer?.contents = thumbnail.cgImage
-
-        CATransaction.commit()
-    }
-
-    func clearStaticThumbnail() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        staticImageLayer?.removeFromSuperlayer()
-        staticImageLayer = nil
-        CATransaction.commit()
-    }
 }
 
 extension VideoPlayerThumbnailView {
     final class Coordinator: NSObject {
         private var currentAssetIdentifier: String?
+        private var loadTask: Task<Void, Never>?
 
         func loadThumbnail(for assetIdentifier: String, in container: ThumbnailContainerView) {
             // Prevent re-loading the same thumbnail
             guard currentAssetIdentifier != assetIdentifier else { return }
             currentAssetIdentifier = assetIdentifier
 
-            // Check for cached thumbnail first (synchronous)
-            if let cachedThumbnail = ScrubberThumbnailCache.shared.loadThumbnail(for: assetIdentifier) {
-                print("✅ VideoThumbnail: Using cached thumbnail")
+            // Cancel any pending load task
+            loadTask?.cancel()
+
+            // Check for cached thumbnail first (synchronous, non-blocking)
+            if let cachedThumbnail = ScrubberThumbnailCache.shared.loadThumbnailSync(for: assetIdentifier) {
                 container.showThumbnail(cachedThumbnail)
                 return
             }
@@ -174,20 +152,19 @@ extension VideoPlayerThumbnailView {
             // Show loading state
             container.showLoading()
 
-            // Generate thumbnail in background
-            DispatchQueue.global(qos: .userInitiated).async {
-                print("📸 VideoThumbnail: Generating thumbnail...")
+            // Generate thumbnail using async API
+            loadTask = Task {
+                let thumbnail = await ScrubberThumbnailCache.shared.loadThumbnail(for: assetIdentifier)
 
-                if let thumbnail = ScrubberThumbnailCache.shared.generateThumbnail(for: assetIdentifier) {
-                    DispatchQueue.main.async {
-                        // Double-check we're still loading the same asset
-                        if self.currentAssetIdentifier == assetIdentifier {
-                            print("✅ VideoThumbnail: Showing generated thumbnail")
-                            container.showThumbnail(thumbnail)
-                        }
+                // Check if cancelled or asset changed
+                guard !Task.isCancelled, self.currentAssetIdentifier == assetIdentifier else {
+                    return
+                }
+
+                if let thumbnail = thumbnail {
+                    await MainActor.run {
+                        container.showThumbnail(thumbnail)
                     }
-                } else {
-                    print("⚠️ VideoThumbnail: Failed to generate thumbnail, keeping gradient")
                 }
             }
         }

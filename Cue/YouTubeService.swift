@@ -25,7 +25,36 @@ class YouTubeService: ObservableObject {
     private var cachedVideos: [String: (videos: [YouTubeVideo], timestamp: Date)] = [:]
     private let cacheExpirationSeconds: TimeInterval = 3600 // Cache for 1 hour
 
-    private init() {}
+    // Disk cache for persistence across app restarts
+    private let cacheDirectory: URL
+    private let cacheFile: URL
+    private static let diskCacheVersion = 1
+
+    /// Structure for disk cache serialization
+    private struct DiskCacheEntry: Codable {
+        let videos: [YouTubeVideo]
+        let timestamp: Date
+    }
+
+    private struct DiskCache: Codable {
+        let version: Int
+        let entries: [String: DiskCacheEntry]
+    }
+
+    private init() {
+        // Setup cache directory
+        let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        cacheDirectory = documentsPath.appendingPathComponent("YouTubeCache", isDirectory: true)
+        cacheFile = cacheDirectory.appendingPathComponent("categories.json")
+
+        // Create directory if needed
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+        // Load cache from disk
+        loadCacheFromDisk()
+
+        print("📺 YouTubeService: Initialized with disk cache at \(cacheDirectory.path)")
+    }
 
     // MARK: - Public API
 
@@ -108,8 +137,9 @@ class YouTubeService: ObservableObject {
 
         print("YouTube: Found \(videos.count) videos over 1 hour for \(category.rawValue)\(minViewCount != nil ? " with 100k+ views" : "")")
 
-        // Cache results
+        // Cache results in memory and persist to disk
         cachedVideos[cacheKey] = (videos: videos, timestamp: Date())
+        saveCacheToDisk()
 
         return videos
     }
@@ -349,6 +379,95 @@ class YouTubeService: ObservableObject {
         // Try without fractional seconds
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: dateString)
+    }
+
+    // MARK: - Disk Cache
+
+    /// Load cached videos from disk into memory
+    private func loadCacheFromDisk() {
+        guard FileManager.default.fileExists(atPath: cacheFile.path) else {
+            print("📺 YouTubeService: No disk cache found")
+            return
+        }
+
+        do {
+            let data = try Data(contentsOf: cacheFile)
+            let diskCache = try JSONDecoder().decode(DiskCache.self, from: data)
+
+            // Check version - clear if outdated
+            if diskCache.version < YouTubeService.diskCacheVersion {
+                print("📺 YouTubeService: Clearing outdated disk cache (v\(diskCache.version) -> v\(YouTubeService.diskCacheVersion))")
+                clearDiskCache()
+                return
+            }
+
+            // Load entries into memory cache
+            var loadedCount = 0
+            for (key, entry) in diskCache.entries {
+                cachedVideos[key] = (videos: entry.videos, timestamp: entry.timestamp)
+                loadedCount += entry.videos.count
+            }
+
+            print("📺 YouTubeService: Loaded \(diskCache.entries.count) categories (\(loadedCount) videos) from disk cache")
+        } catch {
+            print("📺 YouTubeService: Failed to load disk cache: \(error)")
+            clearDiskCache()
+        }
+    }
+
+    /// Save current memory cache to disk
+    private func saveCacheToDisk() {
+        var entries: [String: DiskCacheEntry] = [:]
+
+        for (key, value) in cachedVideos {
+            entries[key] = DiskCacheEntry(videos: value.videos, timestamp: value.timestamp)
+        }
+
+        let diskCache = DiskCache(version: YouTubeService.diskCacheVersion, entries: entries)
+
+        do {
+            let data = try JSONEncoder().encode(diskCache)
+            try data.write(to: cacheFile)
+            print("📺 YouTubeService: Saved \(entries.count) categories to disk cache")
+        } catch {
+            print("📺 YouTubeService: Failed to save disk cache: \(error)")
+        }
+    }
+
+    /// Clear the disk cache
+    func clearDiskCache() {
+        try? FileManager.default.removeItem(at: cacheFile)
+        cachedVideos.removeAll()
+        print("📺 YouTubeService: Disk cache cleared")
+    }
+
+    /// Check if cache has valid (non-expired) data for immediate display
+    func hasCachedData() -> Bool {
+        return !cachedVideos.isEmpty
+    }
+
+    /// Get cached videos without network fetch (for immediate display)
+    func getCachedVideos() -> [YouTubeMixCategory: [YouTubeVideo]] {
+        var result: [YouTubeMixCategory: [YouTubeVideo]] = [:]
+        for category in YouTubeMixCategory.allCases {
+            if let cached = cachedVideos[category.rawValue] {
+                result[category] = cached.videos
+            }
+        }
+        return result
+    }
+
+    /// Check if the cache is still valid (not expired)
+    func isCacheValid() -> Bool {
+        guard !cachedVideos.isEmpty else { return false }
+
+        // Check if any category has valid (non-expired) cache
+        for (_, value) in cachedVideos {
+            if Date().timeIntervalSince(value.timestamp) < cacheExpirationSeconds {
+                return true
+            }
+        }
+        return false
     }
 }
 
