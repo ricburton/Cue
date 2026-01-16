@@ -23,7 +23,7 @@ enum SoundCloudTab: String, CaseIterable {
 }
 
 struct SoundCloudTabView: View {
-    @StateObject private var service = SoundCloudService.shared
+    @ObservedObject private var service = SoundCloudService.shared
     @State private var selectedTab: SoundCloudTab = .liked
 
     // Separate track lists for each tab
@@ -108,6 +108,13 @@ struct SoundCloudTabView: View {
             }
             .task(id: service.isAuthenticated) {
                 await handleAuthStateChange()
+            }
+            .onAppear {
+                // Ensure data loads on appear if authenticated and no tracks yet
+                if service.isAuthenticated && likedTracks.isEmpty && !isLoadingLiked {
+                    print("📋 SoundCloud: onAppear - loading tabs (authenticated but empty)")
+                    loadAllTabs(forceRefresh: false)
+                }
             }
             .onChange(of: selectedTab) { _, newTab in
                 // Load the tab if it hasn't been loaded yet
@@ -752,21 +759,6 @@ struct TrackThumbnailView: View {
                             }
                     }
 
-                    // Duration overlay
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            Text(formatDuration(track.durationInSeconds))
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.white)
-                                .padding(4)
-                                .background(Color.black.opacity(0.6))
-                                .cornerRadius(4)
-                                .padding(4)
-                        }
-                    }
                 }
                 .frame(width: width, height: height)
 

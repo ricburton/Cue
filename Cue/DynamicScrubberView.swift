@@ -118,9 +118,6 @@ struct DynamicScrubberView: View {
                                 onSeek(item.timestamp)
                             }
 
-                            Text(formatTimestamp(item.timestamp))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.white.opacity(0.8))
                         }
                     }
                 }
@@ -133,17 +130,6 @@ struct DynamicScrubberView: View {
                     .opacity(0.4)
             )
 
-            // Time display below scrubber
-            Text(formatTime(currentTime) + " / " + formatTime(duration))
-                .font(.system(size: 14, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(0.9))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(.ultraThinMaterial)
-                        .opacity(0.6)
-                )
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 12)

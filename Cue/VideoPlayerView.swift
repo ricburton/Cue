@@ -250,21 +250,6 @@ struct VideoThumbnailView: View {
                         .transition(.opacity)
                 }
 
-                // Duration overlay in bottom right
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Text(formatDuration(video.duration))
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .foregroundColor(.white)
-                            .padding(4)
-                            .background(Color.black.opacity(0.6))
-                            .cornerRadius(4)
-                            .padding(4)
-                    }
-                }
             }
             .frame(width: width, height: height)
             .contentShape(Rectangle())
@@ -2562,12 +2547,17 @@ struct VideoPlayerDetailView: View {
                         
                         // Prevent player from pausing when app goes to background
                         self.player?.preventsDisplaySleepDuringVideoPlayback = true
-                        
+
+                        // Enable background playback (iOS 16+)
+                        if #available(iOS 16.0, *) {
+                            self.player?.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+                        }
+
                         // Set up remote command center
                         self.setupRemoteCommandCenter()
-                        
+
                         // Time observer is set up in setupTimeObserver()
-                        
+
                         // Update now playing info when item is ready
                         NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemNewErrorLogEntry,
@@ -2576,7 +2566,7 @@ struct VideoPlayerDetailView: View {
                         ) { _ in
                             self.updateNowPlayingInfo()
                         }
-                        
+
                         // Observe when video ends to dismiss player
                         NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemDidPlayToEndTime,
@@ -2590,7 +2580,7 @@ struct VideoPlayerDetailView: View {
                                 self.dismiss()
                             }
                         }
-                        
+
                         // Update now playing info when item status changes
                         let playerObserver = PlayerObserver()
                         playerObserver.onStatusChange = {
@@ -2599,25 +2589,25 @@ struct VideoPlayerDetailView: View {
                         self.observer = playerObserver
                         playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
                         self.observerAdded = true
-                        
+
                         // Initial now playing info
                         self.updateNowPlayingInfo()
-                        
+
                         // Observe player rate to auto-resume if paused
                         self.observePlayerRate()
-                        
+
                         // Set up time observer for scrubber
                         self.setupTimeObserver()
-                        
+
                         // Start thumbnail update timer
                         self.startThumbnailUpdateTimer()
-                        
+
                         // Get duration
                         let durationSeconds = playerItem.duration.seconds
                         if durationSeconds.isFinite {
                             self.duration = durationSeconds
                         }
-                        
+
                         self.player?.play()
                         self.isPlaying = true
                         self.wasPlayingBeforeBackground = true
@@ -2647,12 +2637,17 @@ struct VideoPlayerDetailView: View {
             
             // Prevent player from pausing when app goes to background
             player?.preventsDisplaySleepDuringVideoPlayback = true
-            
+
+            // Enable background playback (iOS 16+)
+            if #available(iOS 16.0, *) {
+                player?.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+            }
+
             // Set up remote command center
             setupRemoteCommandCenter()
-            
+
             // Time observer is set up in setupTimeObserver()
-            
+
             // Update now playing info when item is ready
             NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemNewErrorLogEntry,
@@ -2661,7 +2656,7 @@ struct VideoPlayerDetailView: View {
             ) { _ in
                 self.updateNowPlayingInfo()
             }
-            
+
             // Observe when video ends to dismiss player
             NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
@@ -2675,7 +2670,7 @@ struct VideoPlayerDetailView: View {
                     self.dismiss()
                 }
             }
-            
+
             // Update now playing info when item status changes
             let playerObserver = PlayerObserver()
             playerObserver.onStatusChange = {
@@ -2684,16 +2679,16 @@ struct VideoPlayerDetailView: View {
             self.observer = playerObserver
             playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
             self.observerAdded = true
-            
+
             // Initial now playing info
             updateNowPlayingInfo()
-            
+
             // Observe player rate to auto-resume if paused
             observePlayerRate()
-            
+
             // Set up time observer for scrubber
             setupTimeObserver()
-            
+
             // Start thumbnail update timer
             startThumbnailUpdateTimer()
             

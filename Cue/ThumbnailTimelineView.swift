@@ -174,10 +174,6 @@ struct ThumbnailView: View {
                 onTap()
             }
 
-            // Timestamp label
-            Text(formatTimestamp(timestamp))
-                .font(.caption)  // Larger font (was .caption2)
-                .foregroundColor(.white.opacity(0.85))  // Slightly more visible
         }
     }
     
@@ -275,10 +271,6 @@ struct BookmarkThumbnailView: View {
                 Image(systemName: "heart.fill")
                     .font(.system(size: 11))
                     .foregroundColor(.red)
-
-                Text(formatBookmarkTimestamp(timestamp))
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.85))
             }
         }
     }

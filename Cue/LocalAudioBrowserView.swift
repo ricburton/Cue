@@ -75,7 +75,8 @@ struct LocalAudioBrowserView: View {
             result = result.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
         }
 
-        return result
+        // Sort by size (largest first)
+        return result.sorted { $0.size > $1.size }
     }
 
     var body: some View {
@@ -120,6 +121,12 @@ struct LocalAudioBrowserView: View {
                                 let selectedURLs = files
                                     .filter { selectedFileIDs.contains($0.id) }
                                     .map { $0.url }
+
+                                // Start security access for all selected URLs before passing to import
+                                for url in selectedURLs {
+                                    _ = url.startAccessingSecurityScopedResource()
+                                }
+
                                 onImport(selectedURLs)
                             } label: {
                                 Text("Import (\(selectedFileIDs.count))")
@@ -267,14 +274,9 @@ struct LocalAudioBrowserView: View {
                     if file.isLoading {
                         ProgressView()
                             .scaleEffect(0.6)
-                    } else if let durationText = file.formattedDuration {
-                        HStack(spacing: 2) {
-                            Image(systemName: "clock")
-                                .font(.caption2)
-                            Text(durationText)
-                        }
-                        .font(.caption)
-                        .foregroundColor(file.meetsMinimumDuration ? .green : .orange)
+                    } else if file.formattedDuration != nil {
+                        // Duration available but hidden
+                        EmptyView()
                     }
 
                     // Already imported indicator

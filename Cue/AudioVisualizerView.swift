@@ -11,7 +11,7 @@ struct AudioVisualizerView: View {
     @ObservedObject var analyzer: AudioAnalyzer
     @Binding var selectedIndex: Int
 
-    private let visualizerNames = ["Spectrum", "Circular", "Particles", "Fluid", "Waveform"]
+    private let visualizerCount = 8
 
     var body: some View {
         VStack(spacing: 8) {
@@ -30,15 +30,24 @@ struct AudioVisualizerView: View {
 
                 WaveformVisualizer(analyzer: analyzer)
                     .tag(4)
+
+                FireVisualizer(analyzer: analyzer)
+                    .tag(5)
+
+                OrbitalVisualizer(analyzer: analyzer)
+                    .tag(6)
+
+                Bars3DVisualizer(analyzer: analyzer)
+                    .tag(7)
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
 
             // Custom page indicator
-            HStack(spacing: 8) {
-                ForEach(0..<5, id: \.self) { index in
+            HStack(spacing: 6) {
+                ForEach(0..<visualizerCount, id: \.self) { index in
                     Circle()
                         .fill(index == selectedIndex ? Color.white : Color.white.opacity(0.3))
-                        .frame(width: 8, height: 8)
+                        .frame(width: 6, height: 6)
                         .animation(.easeInOut(duration: 0.2), value: selectedIndex)
                 }
             }
@@ -368,6 +377,327 @@ struct WaveformVisualizer: View {
             }
         }
         .background(Color.black.opacity(0.3))
+    }
+}
+
+// MARK: - Fire Visualizer
+
+struct FireVisualizer: View {
+    @ObservedObject var analyzer: AudioAnalyzer
+    @State private var flames: [Flame] = []
+    @State private var phase: Double = 0
+
+    struct Flame: Identifiable {
+        let id = UUID()
+        var x: CGFloat
+        var y: CGFloat
+        var size: CGFloat
+        var speed: CGFloat
+        var hue: Double
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                Canvas { context, size in
+                    let bass = CGFloat(analyzer.bassLevel)
+                    let mid = CGFloat(analyzer.midLevel)
+
+                    // Draw flames from bottom
+                    for flame in flames {
+                        let pulsedSize = flame.size * (1 + bass * 0.8)
+                        let gradient = RadialGradient(
+                            gradient: Gradient(colors: [
+                                Color(hue: flame.hue, saturation: 0.9, brightness: 1.0),
+                                Color(hue: flame.hue + 0.05, saturation: 0.8, brightness: 0.6).opacity(0.5),
+                                Color.clear
+                            ]),
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: pulsedSize
+                        )
+
+                        let rect = CGRect(
+                            x: flame.x - pulsedSize,
+                            y: flame.y - pulsedSize,
+                            width: pulsedSize * 2,
+                            height: pulsedSize * 2
+                        )
+                        context.fill(Ellipse().path(in: rect), with: .radialGradient(
+                            Gradient(colors: [
+                                Color(hue: flame.hue, saturation: 0.9, brightness: 1.0),
+                                Color(hue: flame.hue + 0.05, saturation: 0.8, brightness: 0.6).opacity(0.5),
+                                Color.clear
+                            ]),
+                            center: CGPoint(x: flame.x, y: flame.y),
+                            startRadius: 0,
+                            endRadius: pulsedSize
+                        ))
+                    }
+
+                    // Add frequency bars at bottom as embers
+                    let barCount = analyzer.frequencyBands.count
+                    let barWidth = size.width / CGFloat(barCount)
+                    for i in 0..<barCount {
+                        let height = CGFloat(analyzer.frequencyBands[i]) * size.height * 0.3
+                        let hue = 0.05 + Double(i) / Double(barCount) * 0.1  // Orange to red
+                        let rect = CGRect(
+                            x: CGFloat(i) * barWidth,
+                            y: size.height - height,
+                            width: barWidth - 1,
+                            height: height
+                        )
+                        context.fill(
+                            Rectangle().path(in: rect),
+                            with: .linearGradient(
+                                Gradient(colors: [
+                                    Color(hue: hue, saturation: 1.0, brightness: 1.0),
+                                    Color(hue: hue - 0.02, saturation: 0.9, brightness: 0.5)
+                                ]),
+                                startPoint: CGPoint(x: 0, y: size.height - height),
+                                endPoint: CGPoint(x: 0, y: size.height)
+                            )
+                        )
+                    }
+                }
+                .onChange(of: timeline.date) { _, _ in
+                    updateFlames(in: geometry.size)
+                }
+            }
+            .onAppear {
+                initializeFlames(in: geometry.size)
+            }
+        }
+        .background(
+            LinearGradient(
+                gradient: Gradient(colors: [Color.black, Color(hue: 0.02, saturation: 0.8, brightness: 0.15)]),
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+
+    private func initializeFlames(in size: CGSize) {
+        flames = (0..<30).map { _ in
+            Flame(
+                x: CGFloat.random(in: 0...size.width),
+                y: CGFloat.random(in: size.height * 0.5...size.height),
+                size: CGFloat.random(in: 15...40),
+                speed: CGFloat.random(in: 2...5),
+                hue: Double.random(in: 0.02...0.12)  // Red to orange
+            )
+        }
+    }
+
+    private func updateFlames(in size: CGSize) {
+        let bass = CGFloat(analyzer.bassLevel)
+
+        for i in 0..<flames.count {
+            flames[i].y -= flames[i].speed * (1 + bass * 2)
+            flames[i].x += CGFloat.random(in: -2...2)
+
+            // Reset flame at bottom when it reaches top
+            if flames[i].y < 0 {
+                flames[i].y = size.height + 20
+                flames[i].x = CGFloat.random(in: 0...size.width)
+            }
+        }
+    }
+}
+
+// MARK: - Orbital Visualizer
+
+struct OrbitalVisualizer: View {
+    @ObservedObject var analyzer: AudioAnalyzer
+    @State private var rotation: Double = 0
+
+    var body: some View {
+        GeometryReader { geometry in
+            let center = CGPoint(x: geometry.size.width / 2, y: geometry.size.height / 2)
+            let maxRadius = min(geometry.size.width, geometry.size.height) * 0.4
+
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                ZStack {
+                    // Multiple orbital rings
+                    ForEach(0..<4, id: \.self) { ring in
+                        OrbitalRing(
+                            analyzer: analyzer,
+                            center: center,
+                            radius: maxRadius * (0.3 + CGFloat(ring) * 0.25),
+                            particleCount: 8 + ring * 4,
+                            rotation: rotation + Double(ring) * 30,
+                            color: ringColor(for: ring)
+                        )
+                    }
+
+                    // Center pulsing core
+                    let coreSize = 30 + CGFloat(analyzer.amplitude) * 40
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                gradient: Gradient(colors: [
+                                    .white,
+                                    Color(hue: 0.6, saturation: 0.8, brightness: 1.0),
+                                    Color(hue: 0.7, saturation: 0.9, brightness: 0.5).opacity(0)
+                                ]),
+                                center: .center,
+                                startRadius: 0,
+                                endRadius: coreSize
+                            )
+                        )
+                        .frame(width: coreSize * 2, height: coreSize * 2)
+                        .position(center)
+                }
+                .onChange(of: timeline.date) { _, _ in
+                    rotation += 0.5 + Double(analyzer.amplitude) * 2
+                }
+            }
+        }
+        .background(Color.black)
+    }
+
+    private func ringColor(for index: Int) -> Color {
+        switch index {
+        case 0: return .cyan
+        case 1: return .blue
+        case 2: return .purple
+        default: return .pink
+        }
+    }
+}
+
+struct OrbitalRing: View {
+    @ObservedObject var analyzer: AudioAnalyzer
+    let center: CGPoint
+    let radius: CGFloat
+    let particleCount: Int
+    let rotation: Double
+    let color: Color
+
+    var body: some View {
+        Canvas { context, size in
+            for i in 0..<particleCount {
+                let angle = (Double(i) / Double(particleCount)) * .pi * 2 + rotation * .pi / 180
+                let bandIndex = i % analyzer.frequencyBands.count
+                let amplitude = CGFloat(analyzer.frequencyBands[bandIndex])
+
+                let particleRadius = radius + amplitude * 30
+                let x = center.x + cos(angle) * particleRadius
+                let y = center.y + sin(angle) * particleRadius
+
+                let particleSize = 4 + amplitude * 12
+
+                let rect = CGRect(
+                    x: x - particleSize / 2,
+                    y: y - particleSize / 2,
+                    width: particleSize,
+                    height: particleSize
+                )
+
+                context.fill(
+                    Circle().path(in: rect),
+                    with: .radialGradient(
+                        Gradient(colors: [color, color.opacity(0)]),
+                        center: CGPoint(x: x, y: y),
+                        startRadius: 0,
+                        endRadius: particleSize
+                    )
+                )
+            }
+
+            // Draw orbital path
+            var path = Path()
+            path.addEllipse(in: CGRect(
+                x: center.x - radius,
+                y: center.y - radius,
+                width: radius * 2,
+                height: radius * 2
+            ))
+            context.stroke(path, with: .color(color.opacity(0.2)), lineWidth: 1)
+        }
+    }
+}
+
+// MARK: - 3D Bars Visualizer
+
+struct Bars3DVisualizer: View {
+    @ObservedObject var analyzer: AudioAnalyzer
+
+    var body: some View {
+        GeometryReader { geometry in
+            Canvas { context, size in
+                let barCount = analyzer.frequencyBands.count
+                let spacing: CGFloat = 4
+                let barWidth = (size.width - CGFloat(barCount - 1) * spacing - 32) / CGFloat(barCount)
+                let startX: CGFloat = 16
+                let depth: CGFloat = 8
+
+                // Draw bars from back to front for proper layering
+                for index in 0..<barCount {
+                    let height = CGFloat(analyzer.frequencyBands[index]) * size.height * 0.8
+                    let x = startX + CGFloat(index) * (barWidth + spacing)
+                    let y = size.height - max(8, height)
+
+                    // Hue based on frequency
+                    let hue = Double(index) / Double(barCount) * 0.8
+
+                    // Main bar face (front)
+                    let mainRect = CGRect(x: x, y: y, width: barWidth, height: max(8, height))
+
+                    // Top face (3D effect)
+                    var topPath = Path()
+                    topPath.move(to: CGPoint(x: x, y: y))
+                    topPath.addLine(to: CGPoint(x: x + depth, y: y - depth))
+                    topPath.addLine(to: CGPoint(x: x + barWidth + depth, y: y - depth))
+                    topPath.addLine(to: CGPoint(x: x + barWidth, y: y))
+                    topPath.closeSubpath()
+
+                    // Right face (3D effect)
+                    var rightPath = Path()
+                    rightPath.move(to: CGPoint(x: x + barWidth, y: y))
+                    rightPath.addLine(to: CGPoint(x: x + barWidth + depth, y: y - depth))
+                    rightPath.addLine(to: CGPoint(x: x + barWidth + depth, y: y - depth + max(8, height)))
+                    rightPath.addLine(to: CGPoint(x: x + barWidth, y: y + max(8, height)))
+                    rightPath.closeSubpath()
+
+                    // Draw right face (darker)
+                    context.fill(rightPath, with: .color(Color(hue: hue, saturation: 0.8, brightness: 0.4)))
+
+                    // Draw top face (lighter)
+                    context.fill(topPath, with: .color(Color(hue: hue, saturation: 0.6, brightness: 0.9)))
+
+                    // Draw main face with gradient
+                    context.fill(
+                        RoundedRectangle(cornerRadius: 2).path(in: mainRect),
+                        with: .linearGradient(
+                            Gradient(colors: [
+                                Color(hue: hue, saturation: 0.8, brightness: 1.0),
+                                Color(hue: hue + 0.05, saturation: 0.9, brightness: 0.6)
+                            ]),
+                            startPoint: CGPoint(x: x, y: y),
+                            endPoint: CGPoint(x: x, y: y + max(8, height))
+                        )
+                    )
+
+                    // Highlight on front face
+                    let highlightRect = CGRect(x: x + 2, y: y + 2, width: 3, height: max(4, height - 4))
+                    context.fill(
+                        RoundedRectangle(cornerRadius: 1).path(in: highlightRect),
+                        with: .color(Color.white.opacity(0.3))
+                    )
+                }
+            }
+        }
+        .background(
+            LinearGradient(
+                gradient: Gradient(colors: [
+                    Color(hue: 0.7, saturation: 0.3, brightness: 0.1),
+                    Color.black
+                ]),
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 }
 
