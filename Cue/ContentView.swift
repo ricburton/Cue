@@ -9,7 +9,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var viewModel = VideoPlayerViewModel()
-    @State private var selectedTab = 0 // 0 = SoundCloud, 1 = YouTube, 2 = Videos, 3 = Audio
+    @State private var selectedTab = 0 // 0 = SoundCloud, 1 = YouTube, 2 = Videos, 3 = Audio, 4 = App Store Connect
     @State private var shouldRestorePlayback = false
     @State private var restoredState: PlaybackState?
     @State private var isVideoTabInitialized = false
@@ -68,6 +68,13 @@ struct ContentView: View {
                     Label("Audio", systemImage: "headphones")
                 }
                 .tag(3)
+
+            // App Store Connect Tab
+            AppStoreConnectTabView()
+                .tabItem {
+                    Label("App Store", systemImage: "app.badge.checkmark")
+                }
+                .tag(4)
         }
         .onAppear {
             restoreLastPlaybackState()
