@@ -145,6 +145,22 @@ struct VideoPickerThumbnailView: View {
                         .padding(6)
                 }
                 
+                // Duration overlay
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Text(formatDuration(video.duration))
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.7))
+                            .cornerRadius(4)
+                            .padding(4)
+                    }
+                }
             }
             .frame(width: size, height: size)
             .contentShape(Rectangle())

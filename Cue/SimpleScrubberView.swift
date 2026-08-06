@@ -118,6 +118,20 @@ struct SimpleScrubberView: View {
             }
             .frame(height: 44)
 
+            // Time labels - refined typography
+            HStack {
+                Text(formatTime(currentTime))
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.85))
+                    .monospacedDigit()
+
+                Spacer()
+
+                Text("-" + formatTime(duration - currentTime))
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.6))
+                    .monospacedDigit()
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)

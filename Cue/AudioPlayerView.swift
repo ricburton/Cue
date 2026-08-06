@@ -659,7 +659,10 @@ struct AudioPlayerView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "heart.fill")
                         .foregroundColor(.red)
-                        .font(.system(size: 14))
+                        .font(.system(size: 11))
+                    Text(formatTimestamp(bookmark.timestamp))
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.9))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)

@@ -151,6 +151,9 @@ struct IntervalThumbnailView: View {
                 onTap()
             }
 
+            Text(formatTimestamp(timestamp))
+                .font(.system(size: 9))  // Smaller font
+                .foregroundColor(.white.opacity(0.75))
         }
     }
 

@@ -81,6 +81,19 @@ struct AudioScrubberView: View {
             
             // Large scrubber
             VStack(spacing: 12) {
+                // Time labels
+                HStack {
+                    Text(formatTime(currentTime))
+                        .font(.system(size: 16, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.9))
+                    
+                    Spacer()
+                    
+                    Text(formatTime(duration))
+                        .font(.system(size: 16, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.9))
+                }
+                
                 // Scrubber track
                 GeometryReader { geometry in
                     ZStack(alignment: .leading) {

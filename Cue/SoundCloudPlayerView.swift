@@ -16,7 +16,7 @@ struct SoundCloudPlayerView: View {
     let onDismiss: () -> Void
     let onTrackChange: ((SoundCloudTrack) -> Void)?
 
-    @ObservedObject private var service = SoundCloudService.shared
+    @StateObject private var service = SoundCloudService.shared
     @StateObject private var bookmarkManager = BookmarkManager.shared
     @State private var player: AVPlayer?
     @State private var isPlaying = false
@@ -170,7 +170,10 @@ struct SoundCloudPlayerView: View {
                                                     HStack(spacing: 6) {
                                                         Image(systemName: "heart.fill")
                                                             .foregroundColor(.red)
-                                                            .font(.system(size: 14))
+                                                            .font(.caption2)
+                                                        Text(formatTimestamp(bookmark.timestamp))
+                                                            .font(.caption2)
+                                                            .foregroundColor(.white)
                                                     }
                                                     .padding(6)
                                                     .background(
@@ -865,7 +868,10 @@ struct SoundCloudPlayerView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "heart.fill")
                         .foregroundColor(.red)
-                        .font(.system(size: 14))
+                        .font(.system(size: 11))
+                    Text(formatTimestamp(bookmark.timestamp))
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.9))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
