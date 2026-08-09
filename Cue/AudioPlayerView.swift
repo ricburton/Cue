@@ -553,6 +553,8 @@ struct AudioPlayerView: View {
 
     private func seek(to time: Double) {
         let cmTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        // Audio has no video keyframes, so exact seeks are already cheap -
+        // keep them precise so bookmark jumps land on the saved cue point
         player?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = time
         updateNowPlayingInfo()

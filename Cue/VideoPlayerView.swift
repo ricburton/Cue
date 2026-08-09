@@ -12,6 +12,31 @@ import Photos
 import AVFoundation
 import MediaPlayer
 
+// Fast interactive seeking: a 1s tolerance lets AVFoundation start decoding
+// from the nearest keyframe instead of seeking frame-accurately, which makes
+// scrubbing, skips, and bookmark jumps feel instant on long videos.
+// Frame-accuracy is irrelevant here - skips snap to 15-minute marks anyway.
+extension AVPlayer {
+    static let interactiveSeekTolerance = CMTime(seconds: 1, preferredTimescale: 600)
+
+    func fastSeek(to time: CMTime, completionHandler: @escaping (Bool) -> Void) {
+        seek(
+            to: time,
+            toleranceBefore: AVPlayer.interactiveSeekTolerance,
+            toleranceAfter: AVPlayer.interactiveSeekTolerance,
+            completionHandler: completionHandler
+        )
+    }
+
+    func fastSeek(to time: CMTime) {
+        seek(
+            to: time,
+            toleranceBefore: AVPlayer.interactiveSeekTolerance,
+            toleranceAfter: AVPlayer.interactiveSeekTolerance
+        )
+    }
+}
+
 // Shared player manager to ensure only one video plays at a time
 class VideoPlayerManager {
     static let shared = VideoPlayerManager()
@@ -1360,8 +1385,12 @@ struct VideoPlayerExpandedView: View {
         
         let imageGenerator = AVAssetImageGenerator(asset: asset)
         imageGenerator.appliesPreferredTrackTransform = true
-        imageGenerator.requestedTimeToleranceAfter = .zero
-        imageGenerator.requestedTimeToleranceBefore = .zero
+        // Lock-screen artwork doesn't need frame accuracy - a bounded tolerance
+        // lets the generator use a nearby keyframe (cheap) while still showing
+        // a frame close to the current position
+        let artworkTolerance = CMTime(seconds: 5, preferredTimescale: 600)
+        imageGenerator.requestedTimeToleranceAfter = artworkTolerance
+        imageGenerator.requestedTimeToleranceBefore = artworkTolerance
         imageGenerator.maximumSize = CGSize(width: 1000, height: 1000)
         
         Task {
@@ -1440,12 +1469,15 @@ struct VideoPlayerExpandedView: View {
 
                         self.setupRemoteCommandCenter()
 
-                        // Preload thumbnails for timeline if video is 15 minutes or longer
-                        if self.duration >= 900 {
+                        // Preload thumbnails for timeline if video is 15 minutes or longer.
+                        // Use video.duration (known from the Photos asset) - the
+                        // @State duration is still 0 at this point, which used to
+                        // silently skip the preload entirely
+                        if self.video.duration >= 900 {
                             Task {
                                 await VideoThumbnailCache.shared.preloadThumbnails(
                                     for: assetIdentifier,
-                                    duration: self.duration
+                                    duration: self.video.duration
                                 )
                             }
                         }
@@ -1509,7 +1541,7 @@ struct VideoPlayerExpandedView: View {
                            state.identifier == assetIdentifier {
                             print("🎯 Seeking to restored position: \(state.position)s")
                             let seekTime = CMTime(seconds: state.position, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                            self.player?.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                            self.player?.fastSeek(to: seekTime)
                             self.currentTime = state.position
 
                             // Hide bookmark controls on auto-restore
@@ -1592,12 +1624,13 @@ struct VideoPlayerExpandedView: View {
 
             setupRemoteCommandCenter()
             
-            // Preload thumbnails for timeline if video is 15 minutes or longer
-            if self.duration >= 900 {
+            // Preload thumbnails for timeline if video is 15 minutes or longer.
+            // Use video.duration - the @State duration is still 0 here
+            if video.duration >= 900 {
                 Task {
                     await VideoThumbnailCache.shared.preloadThumbnails(
                         for: video.assetIdentifier ?? video.id,
-                        duration: self.duration
+                        duration: video.duration
                     )
                 }
             }
@@ -1679,16 +1712,25 @@ struct VideoPlayerExpandedView: View {
     private func setupTimeObserver() {
         guard let player = player else { return }
         
-        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        // 4Hz is plenty for the scrubbers on hour-long videos; every tick
+        // triggers a full SwiftUI re-render of the player, so 10Hz was pure churn
+        let interval = CMTime(seconds: 0.25, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
             guard !self.isDragging && !self.isSeeking else { return }
             self.currentTime = time.seconds
 
+            // Only touch state that actually changed - each set invalidates the view
             if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
-                self.duration = playerItem.duration.seconds
+                let durationSeconds = playerItem.duration.seconds
+                if self.duration != durationSeconds {
+                    self.duration = durationSeconds
+                }
             }
 
-            self.isPlaying = player.rate > 0
+            let isCurrentlyPlaying = player.rate > 0
+            if self.isPlaying != isCurrentlyPlaying {
+                self.isPlaying = isCurrentlyPlaying
+            }
 
             // Save playback state for restoration after app termination
             // Only save if actively playing - don't save paused state
@@ -1696,7 +1738,7 @@ struct VideoPlayerExpandedView: View {
                 PlaybackStateManager.shared.saveVideoPlayback(
                     assetIdentifier: assetIdentifier,
                     position: time.seconds,
-                    isPlaying: self.isPlaying
+                    isPlaying: isCurrentlyPlaying
                 )
             }
         }
@@ -1730,7 +1772,7 @@ struct VideoPlayerExpandedView: View {
         guard let player = player else { return }
 
         let seekTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+        player.fastSeek(to: seekTime) { completed in
             if completed {
                 // Don't update currentTime here - it's already set optimistically
                 // Wait a moment for the player to fully update before allowing time observer to resume
@@ -1769,7 +1811,7 @@ struct VideoPlayerExpandedView: View {
                     self.currentTime = seekTimeSeconds
                 }
 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -1790,7 +1832,7 @@ struct VideoPlayerExpandedView: View {
                     self.currentTime = seekTimeSeconds
                 }
 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -1812,7 +1854,7 @@ struct VideoPlayerExpandedView: View {
                 self.currentTime = seekTimeSeconds
             }
 
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+            player.fastSeek(to: seekTime) { completed in
                 if completed {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         self.isSeeking = false
@@ -1870,7 +1912,7 @@ struct VideoPlayerExpandedView: View {
                     self.currentTime = seekTimeSeconds
                 }
                 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -1895,7 +1937,7 @@ struct VideoPlayerExpandedView: View {
                     self.currentTime = seekTimeSeconds
                 }
                 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -1921,7 +1963,7 @@ struct VideoPlayerExpandedView: View {
                 self.currentTime = seekTimeSeconds
             }
             
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+            player.fastSeek(to: seekTime) { completed in
                 if completed {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         self.isSeeking = false
@@ -2493,9 +2535,13 @@ struct VideoPlayerDetailView: View {
         // Generate thumbnail at current video position with high resolution
         let imageGenerator = AVAssetImageGenerator(asset: asset)
         imageGenerator.appliesPreferredTrackTransform = true
-        imageGenerator.requestedTimeToleranceAfter = .zero
-        imageGenerator.requestedTimeToleranceBefore = .zero
-        
+
+        // Lock-screen artwork doesn't need frame accuracy - a bounded tolerance
+        // lets the generator use a nearby keyframe (cheap) while still showing
+        // a frame close to the current position
+        let artworkTolerance = CMTime(seconds: 5, preferredTimescale: 600)
+        imageGenerator.requestedTimeToleranceAfter = artworkTolerance
+        imageGenerator.requestedTimeToleranceBefore = artworkTolerance
         // Use high resolution (1000x1000) for better quality on lock screen
         imageGenerator.maximumSize = CGSize(width: 1000, height: 1000)
         
@@ -2522,7 +2568,7 @@ struct VideoPlayerDetailView: View {
         generateThumbnailFromCurrentTime()
         
         // Create a timer that updates the thumbnail every 30 seconds
-        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
+        thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
             self.generateThumbnailFromCurrentTime()
         }
         
@@ -2711,19 +2757,25 @@ struct VideoPlayerDetailView: View {
     private func setupTimeObserver() {
         guard let player = player else { return }
         
-        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        let interval = CMTime(seconds: 0.25, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
             // Don't update if dragging or seeking
             guard !self.isDragging && !self.isSeeking else { return }
             self.currentTime = time.seconds
-            
-            // Update duration if needed
+
+            // Update duration if needed - only when it actually changed
             if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
-                self.duration = playerItem.duration.seconds
+                let durationSeconds = playerItem.duration.seconds
+                if self.duration != durationSeconds {
+                    self.duration = durationSeconds
+                }
             }
-            
-            // Update playing state
-            self.isPlaying = player.rate > 0
+
+            // Update playing state - only when it actually changed
+            let isCurrentlyPlaying = player.rate > 0
+            if self.isPlaying != isCurrentlyPlaying {
+                self.isPlaying = isCurrentlyPlaying
+            }
         }
     }
     
@@ -2755,7 +2807,7 @@ struct VideoPlayerDetailView: View {
         guard let player = player else { return }
 
         let seekTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+        player.fastSeek(to: seekTime) { completed in
             if completed {
                 // Don't update currentTime here - it's already set optimistically
                 // Wait a moment for the player to fully update before allowing time observer to resume
@@ -2798,7 +2850,7 @@ struct VideoPlayerDetailView: View {
                     self.currentTime = seekTimeSeconds
                 }
                 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -2821,7 +2873,7 @@ struct VideoPlayerDetailView: View {
                     self.currentTime = seekTimeSeconds
                 }
                 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -2845,7 +2897,7 @@ struct VideoPlayerDetailView: View {
                 self.currentTime = seekTimeSeconds
             }
 
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+            player.fastSeek(to: seekTime) { completed in
                 if completed {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         self.isSeeking = false
@@ -2903,7 +2955,7 @@ struct VideoPlayerDetailView: View {
                     self.currentTime = seekTimeSeconds
                 }
 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -2929,7 +2981,7 @@ struct VideoPlayerDetailView: View {
                     self.currentTime = seekTimeSeconds
                 }
                 
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+                player.fastSeek(to: seekTime) { completed in
                     if completed {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.isSeeking = false
@@ -2956,7 +3008,7 @@ struct VideoPlayerDetailView: View {
                 self.currentTime = seekTimeSeconds
             }
             
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
+            player.fastSeek(to: seekTime) { completed in
                 if completed {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         self.isSeeking = false

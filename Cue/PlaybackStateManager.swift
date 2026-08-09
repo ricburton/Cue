@@ -51,6 +51,23 @@ class PlaybackStateManager {
     private var autoSaveTimer: Timer?
     private var pendingState: PlaybackState?
 
+    // These save methods are called from periodic time observers (several times
+    // a second). Encoding the payload (which can include full artwork data) on
+    // every tick is wasteful - the payload only changes when the item changes,
+    // so cache the encoded data per identifier.
+    private var encodedPayloadKey: String?
+    private var encodedPayloadData: Data?
+
+    private func cachedEncode<T: Encodable>(_ value: T, key: String) -> Data? {
+        if encodedPayloadKey == key {
+            return encodedPayloadData
+        }
+        let data = try? JSONEncoder().encode(value)
+        encodedPayloadKey = key
+        encodedPayloadData = data
+        return data
+    }
+
     private init() {
         startAutoSave()
     }
@@ -69,12 +86,11 @@ class PlaybackStateManager {
             youtubeVideoData: nil
         )
         pendingState = state
-        print("Pending video state save: \(assetIdentifier) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func saveSoundCloudPlayback(track: SoundCloudTrack, position: Double, isPlaying: Bool) {
         // Encode the track for restoration
-        let trackData = try? JSONEncoder().encode(track)
+        let trackData = cachedEncode(track, key: "soundcloud_\(track.id)")
 
         let state = PlaybackState(
             source: .soundcloud,
@@ -87,12 +103,11 @@ class PlaybackStateManager {
             youtubeVideoData: nil
         )
         pendingState = state
-        print("Pending SoundCloud state save: \(track.title) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func saveYouTubePlayback(video: YouTubeVideo, position: Double, isPlaying: Bool) {
         // Encode the video for restoration
-        let videoData = try? JSONEncoder().encode(video)
+        let videoData = cachedEncode(video, key: "youtube_\(video.id)")
 
         let state = PlaybackState(
             source: .youtube,
@@ -105,12 +120,12 @@ class PlaybackStateManager {
             youtubeVideoData: videoData
         )
         pendingState = state
-        print("Pending YouTube state save: \(video.title) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func saveAudioFilePlayback(file: AudioFile, position: Double, isPlaying: Bool) {
-        // Encode the audio file for restoration
-        let fileData = try? JSONEncoder().encode(file)
+        // Encode the audio file for restoration (can include large artwork data,
+        // so the cached encode matters here)
+        let fileData = cachedEncode(file, key: "audiofile_\(file.id)")
 
         let state = PlaybackState(
             source: .audioFile,
@@ -124,7 +139,6 @@ class PlaybackStateManager {
             audioFileData: fileData
         )
         pendingState = state
-        print("Pending AudioFile state save: \(file.title) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func getYouTubeVideo(from state: PlaybackState) -> YouTubeVideo? {

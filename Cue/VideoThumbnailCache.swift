@@ -83,7 +83,9 @@ actor VideoThumbnailCache {
         // Request AVAsset
         return await withCheckedContinuation { continuation in
             let options = PHVideoRequestOptions()
-            options.deliveryMode = .highQualityFormat
+            // Fast format is plenty for 160x120 thumbnails and avoids pulling
+            // the full-quality asset while the video is playing
+            options.deliveryMode = .fastFormat
             options.isNetworkAccessAllowed = true
             
             PHImageManager.default().requestAVAsset(
@@ -108,9 +110,14 @@ actor VideoThumbnailCache {
     private func generateThumbnailFromAVAsset(_ asset: AVAsset, at timestamp: TimeInterval) async -> UIImage? {
         let imageGenerator = AVAssetImageGenerator(asset: asset)
         imageGenerator.appliesPreferredTrackTransform = true
-        imageGenerator.requestedTimeToleranceAfter = .zero
-        imageGenerator.requestedTimeToleranceBefore = .zero
-        
+
+        // Timeline thumbnails sit at 15-minute intervals - a few seconds of
+        // tolerance lets the generator grab the nearest keyframe instead of
+        // decoding to the exact frame, which is dramatically cheaper at startup
+        let tolerance = CMTime(seconds: 5, preferredTimescale: 600)
+        imageGenerator.requestedTimeToleranceAfter = tolerance
+        imageGenerator.requestedTimeToleranceBefore = tolerance
+
         // Set a reasonable maximum size for thumbnails
         imageGenerator.maximumSize = CGSize(width: 160, height: 120) // 2x the display size
         
