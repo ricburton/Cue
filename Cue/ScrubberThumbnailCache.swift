@@ -23,6 +23,16 @@ actor ScrubberThumbnailCache {
     private var generationTasks: [String: Task<UIImage?, Never>] = [:]
     private var activeGenerations = 0
     private let maxConcurrent = 3
+    private var slotWaiters: [CheckedContinuation<Void, Never>] = []
+
+    // In-memory layer over the disk cache so repeated cell appearances during
+    // scrolling don't re-read and re-decode JPEGs from disk on the main thread.
+    // NSCache is thread-safe and evicts automatically under memory pressure.
+    private static let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 300
+        return cache
+    }()
 
     /// Sanitize asset identifier to be safe for use as a filename
     /// PHAsset identifiers can contain "/" characters which are invalid in filenames
@@ -50,13 +60,18 @@ actor ScrubberThumbnailCache {
         print("📸 ThumbnailCache: Initialized at \(cacheDirectory.path)")
     }
 
-    /// Load thumbnail from disk cache (synchronous, safe to call from anywhere)
+    /// Load thumbnail from memory or disk cache (synchronous, safe to call from anywhere)
     nonisolated func loadThumbnailSync(for assetIdentifier: String) -> UIImage? {
+        if let cached = Self.memoryCache.object(forKey: assetIdentifier as NSString) {
+            return cached
+        }
+
         let filename = sanitizedFilename(for: assetIdentifier)
         let cachesPath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let path = cachesPath.appendingPathComponent("VideoThumbnails/\(filename).jpg")
 
         if let image = UIImage(contentsOfFile: path.path) {
+            Self.memoryCache.setObject(image, forKey: assetIdentifier as NSString)
             return image
         }
         return nil
@@ -74,9 +89,21 @@ actor ScrubberThumbnailCache {
             return await existingTask.value
         }
 
-        // Wait for slot if at max concurrency
-        while activeGenerations >= maxConcurrent {
-            try? await Task.sleep(nanoseconds: 50_000_000) // 50ms
+        // Wait for slot if at max concurrency (continuation-based, no polling)
+        await acquireSlot()
+
+        // Work may have completed or become moot while we waited in the queue
+        if let cached = loadThumbnailSync(for: assetIdentifier) {
+            releaseSlot()
+            return cached
+        }
+        if Task.isCancelled {
+            releaseSlot()
+            return nil
+        }
+        if let existingTask = generationTasks[assetIdentifier] {
+            releaseSlot()
+            return await existingTask.value
         }
 
         // Create generation task
@@ -84,15 +111,37 @@ actor ScrubberThumbnailCache {
             await generateThumbnailInternal(for: assetIdentifier)
         }
         generationTasks[assetIdentifier] = task
-        activeGenerations += 1
 
         let result = await task.value
 
         // Cleanup
         generationTasks.removeValue(forKey: assetIdentifier)
-        activeGenerations -= 1
+        releaseSlot()
+
+        if let result = result {
+            Self.memoryCache.setObject(result, forKey: assetIdentifier as NSString)
+        }
 
         return result
+    }
+
+    private func acquireSlot() async {
+        if activeGenerations < maxConcurrent {
+            activeGenerations += 1
+            return
+        }
+        // Slot is transferred by releaseSlot without decrementing the count
+        await withCheckedContinuation { continuation in
+            slotWaiters.append(continuation)
+        }
+    }
+
+    private func releaseSlot() {
+        if slotWaiters.isEmpty {
+            activeGenerations -= 1
+        } else {
+            slotWaiters.removeFirst().resume()
+        }
     }
 
     /// Internal generation - called within actor context
@@ -266,6 +315,7 @@ actor ScrubberThumbnailCache {
 
     /// Clear all cached thumbnails
     func clearCache() {
+        Self.memoryCache.removeAllObjects()
         try? FileManager.default.removeItem(at: cacheDirectory)
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         print("🗑️ ThumbnailCache: Cleared cache")

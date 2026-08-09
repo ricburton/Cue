@@ -16,7 +16,6 @@ struct LocalAudioFile: Identifiable {
     let name: String
     let size: Int64
     var duration: TimeInterval?
-    var isLoading: Bool = false
 
     var formattedSize: String {
         let formatter = ByteCountFormatter()
@@ -264,10 +263,7 @@ struct LocalAudioBrowserView: View {
                         .foregroundColor(.secondary)
 
                     // Duration
-                    if file.isLoading {
-                        ProgressView()
-                            .scaleEffect(0.6)
-                    } else if let durationText = file.formattedDuration {
+                    if let durationText = file.formattedDuration {
                         HStack(spacing: 2) {
                             Image(systemName: "clock")
                                 .font(.caption2)
@@ -312,35 +308,32 @@ struct LocalAudioBrowserView: View {
     private func processSelectedFiles(_ urls: [URL]) async {
         isLoading = true
 
+        // Load file info concurrently (bounded) - duration reads are I/O bound
+        // and were previously serial, which made large imports crawl
         var newFiles: [LocalAudioFile] = []
-        let fileManager = FileManager.default
+        let maxConcurrent = 4
 
-        for url in urls {
-            // Start accessing security-scoped resource
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessing {
-                    url.stopAccessingSecurityScopedResource()
+        await withTaskGroup(of: LocalAudioFile?.self) { group in
+            var nextIndex = 0
+
+            func addNextTask() {
+                guard nextIndex < urls.count else { return }
+                let url = urls[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await loadFileInfo(for: url)
                 }
             }
 
-            // Get file size
-            if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? Int64 {
+            for _ in 0..<min(maxConcurrent, urls.count) {
+                addNextTask()
+            }
 
-                var file = LocalAudioFile(
-                    url: url,
-                    name: url.deletingPathExtension().lastPathComponent,
-                    size: size,
-                    isLoading: true
-                )
-
-                // Get duration
-                let duration = await getDuration(for: url)
-                file.duration = duration
-                file.isLoading = false
-
-                newFiles.append(file)
+            for await result in group {
+                if let file = result {
+                    newFiles.append(file)
+                }
+                addNextTask()
             }
         }
 
@@ -363,6 +356,30 @@ struct LocalAudioBrowserView: View {
         for file in newFiles where file.meetsMinimumDuration && !isAlreadyImported(file) {
             selectedFileIDs.insert(file.id)
         }
+    }
+
+    private func loadFileInfo(for url: URL) async -> LocalAudioFile? {
+        // Start accessing security-scoped resource
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        // Get file size
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int64 else {
+            return nil
+        }
+
+        var file = LocalAudioFile(
+            url: url,
+            name: url.deletingPathExtension().lastPathComponent,
+            size: size
+        )
+        file.duration = await getDuration(for: url)
+        return file
     }
 
     private func getDuration(for url: URL) async -> TimeInterval? {

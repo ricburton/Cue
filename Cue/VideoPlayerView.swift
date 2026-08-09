@@ -88,7 +88,6 @@ struct VideoPlayerView: View {
                         let screenHeight = geometry.size.height
                         let padding: CGFloat = 12
                         let spacing: CGFloat = 6
-                        let _ = print("📹 VideoPlayerView: Showing video grid with \(viewModel.videos.count) videos")
                         let itemHeight = screenHeight * 0.15 // 15% of screen height
                         let totalPadding = padding * 2 + spacing
                         let itemWidth = (screenWidth - totalPadding) / 2

@@ -22,6 +22,12 @@ class VideoPreviewCache {
     private let cacheDirectory: URL
     private let fileManager = FileManager.default
 
+    // In-flight generation tracking: dedupes concurrent requests for the same asset
+    // so the grid cells and the background pre-generation pass never run two
+    // AVAssetExportSessions for one video (they'd race on the same output file)
+    private var pendingCompletions: [String: [(URL?) -> Void]] = [:]
+    private let syncQueue = DispatchQueue(label: "com.cue.videoPreviewCache.sync")
+
     /// Sanitize asset identifier to be safe for use as a filename
     /// PHAsset identifiers can contain "/" characters which are invalid in filenames
     private func sanitizedFilename(for assetIdentifier: String) -> String {
@@ -70,34 +76,77 @@ class VideoPreviewCache {
             completion(cachedURL)
             return
         }
-        
+
+        // Dedupe: if a generation for this asset is already in flight, just queue
+        // the completion instead of starting a second export
+        let isFirstRequest: Bool = syncQueue.sync {
+            if pendingCompletions[assetIdentifier] != nil {
+                pendingCompletions[assetIdentifier]?.append(completion)
+                return false
+            }
+            pendingCompletions[assetIdentifier] = [completion]
+            return true
+        }
+        guard isFirstRequest else { return }
+
         // Fetch the asset
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
         guard let asset = fetchResult.firstObject else {
-            completion(nil)
+            finishGeneration(for: assetIdentifier, url: nil)
             return
         }
-        
+
         // Request the video asset
         let options = PHVideoRequestOptions()
         options.deliveryMode = .fastFormat
         options.isNetworkAccessAllowed = false
-        
-        PHImageManager.default().requestAVAsset(
-            forVideo: asset,
-            options: options
-        ) { [weak self] avAsset, _, _ in
-            guard let self = self, let avAsset = avAsset else {
-                completion(nil)
+
+        // requestAVAsset can hang indefinitely (see CLAUDE.md); guard with a
+        // timeout so a stuck request can't permanently block generation for
+        // this asset now that requests are deduped through pendingCompletions
+        var didStart = false
+        let startOnce: (AVAsset?) -> Void = { [weak self] avAsset in
+            let shouldProceed: Bool = self?.syncQueue.sync {
+                if didStart { return false }
+                didStart = true
+                return true
+            } ?? false
+            guard shouldProceed, let self = self else { return }
+
+            guard let avAsset = avAsset else {
+                self.finishGeneration(for: assetIdentifier, url: nil)
                 return
             }
-            
+
             // Generate preview on background queue
             Task {
                 let previewURL = await self.createPreviewVideo(from: avAsset, assetIdentifier: assetIdentifier)
-                await MainActor.run {
-                    completion(previewURL)
-                }
+                self.finishGeneration(for: assetIdentifier, url: previewURL)
+            }
+        }
+
+        PHImageManager.default().requestAVAsset(
+            forVideo: asset,
+            options: options
+        ) { avAsset, _, _ in
+            startOnce(avAsset)
+        }
+
+        // Timeout: fail this request (callers can retry later) if Photos never calls back
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) {
+            startOnce(nil)
+        }
+    }
+
+    /// Deliver the result to every caller that requested this asset while
+    /// generation was in flight. Completions run on the main queue.
+    private func finishGeneration(for assetIdentifier: String, url: URL?) {
+        let completions = syncQueue.sync {
+            pendingCompletions.removeValue(forKey: assetIdentifier)
+        } ?? []
+        DispatchQueue.main.async {
+            for completion in completions {
+                completion(url)
             }
         }
     }

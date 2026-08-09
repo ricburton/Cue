@@ -28,6 +28,7 @@ class VideoPlayerViewModel: ObservableObject {
     private let quickThumbnailSize = CGSize(width: 80, height: 80)
     private let regularThumbnailSize = CGSize(width: 150, height: 150)
     private let savedVideosKey = "savedVideoIdentifiers"
+    private var lastSavedIdentifiers: [String]?
 
     init() {
         // Check if we have saved videos
@@ -40,8 +41,41 @@ class VideoPlayerViewModel: ObservableObject {
     
     private func saveVideos() {
         // Save video identifiers to UserDefaults
+        // Skip the write when only thumbnails changed - the identifier list is
+        // what's persisted, and didSet fires for every in-place element update
         let identifiers = videos.map { $0.id }
+        guard identifiers != lastSavedIdentifiers else { return }
+        lastSavedIdentifiers = identifiers
         UserDefaults.standard.set(identifiers, forKey: savedVideosKey)
+    }
+
+    /// Apply a batch of thumbnail updates with a single published array change,
+    /// so the grid re-renders once per batch instead of once per element
+    @MainActor
+    private func applyThumbnailUpdates(_ updates: [(identifier: String, thumbnail: UIImage?)]) {
+        var updatedVideos = videos
+        var didChange = false
+
+        for update in updates {
+            guard let thumbnail = update.thumbnail,
+                  let videoIndex = updatedVideos.firstIndex(where: { $0.id == update.identifier }),
+                  updatedVideos[videoIndex].thumbnail == nil else { continue }
+
+            let existingVideo = updatedVideos[videoIndex]
+            updatedVideos[videoIndex] = VideoItem(
+                id: existingVideo.id,
+                name: existingVideo.name,
+                url: existingVideo.url,
+                thumbnail: thumbnail,
+                duration: existingVideo.duration,
+                assetIdentifier: existingVideo.assetIdentifier
+            )
+            didChange = true
+        }
+
+        if didChange {
+            videos = updatedVideos
+        }
     }
 
     private func fetchAssets(for identifiers: [String]) -> [String: PHAsset] {
@@ -147,25 +181,7 @@ class VideoPlayerViewModel: ObservableObject {
                     if pendingUpdates.count >= batchSize || index >= identifiers.count {
                         let updates = pendingUpdates
                         pendingUpdates.removeAll()
-
-                        await MainActor.run {
-                            for update in updates {
-                                if let videoIndex = self.videos.firstIndex(where: { $0.id == update.identifier }) {
-                                    let existingVideo = self.videos[videoIndex]
-                                    if existingVideo.thumbnail == nil {
-                                        let updatedVideo = VideoItem(
-                                            id: existingVideo.id,
-                                            name: existingVideo.name,
-                                            url: existingVideo.url,
-                                            thumbnail: update.thumbnail,
-                                            duration: existingVideo.duration,
-                                            assetIdentifier: existingVideo.assetIdentifier
-                                        )
-                                        self.videos[videoIndex] = updatedVideo
-                                    }
-                                }
-                            }
-                        }
+                        await applyThumbnailUpdates(updates)
                     }
 
                     // Start next task if available
@@ -190,24 +206,7 @@ class VideoPlayerViewModel: ObservableObject {
 
                 // Apply any remaining updates
                 if !pendingUpdates.isEmpty {
-                    await MainActor.run {
-                        for update in pendingUpdates {
-                            if let videoIndex = self.videos.firstIndex(where: { $0.id == update.identifier }) {
-                                let existingVideo = self.videos[videoIndex]
-                                if existingVideo.thumbnail == nil {
-                                    let updatedVideo = VideoItem(
-                                        id: existingVideo.id,
-                                        name: existingVideo.name,
-                                        url: existingVideo.url,
-                                        thumbnail: update.thumbnail,
-                                        duration: existingVideo.duration,
-                                        assetIdentifier: existingVideo.assetIdentifier
-                                    )
-                                    self.videos[videoIndex] = updatedVideo
-                                }
-                            }
-                        }
-                    }
+                    await applyThumbnailUpdates(pendingUpdates)
                 }
             }
 

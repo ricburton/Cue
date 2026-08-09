@@ -39,10 +39,24 @@ struct AudioFile: Codable, Identifiable, Equatable {
         return url
     }
 
+    // Decoded artwork is cached: this property is hit on every grid cell render,
+    // and UIImage(data:) decodes the full image each call, which stutters scrolling
+    private static let artworkCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 100
+        return cache
+    }()
+
     // Computed property for artwork UIImage
     var artwork: UIImage? {
         guard let data = artworkData else { return nil }
-        return UIImage(data: data)
+        let key = id as NSString
+        if let cached = Self.artworkCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = UIImage(data: data) else { return nil }
+        Self.artworkCache.setObject(image, forKey: key)
+        return image
     }
 
     // Formatted duration string

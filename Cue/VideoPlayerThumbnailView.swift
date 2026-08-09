@@ -113,8 +113,19 @@ final class ThumbnailContainerView: UIView {
         loadingGradientLayer.frame = bounds
     }
 
-    func showThumbnail(_ image: UIImage) {
+    func showThumbnail(_ image: UIImage, animated: Bool = true) {
         imageView.image = image
+
+        // Only animate the very first reveal; a cached thumbnail or an image
+        // swap on cell reuse must appear instantly or scrolling flickers
+        guard animated && imageView.alpha < 1.0 else {
+            imageView.layer.removeAllAnimations()
+            loadingView.layer.removeAllAnimations()
+            imageView.alpha = 1.0
+            loadingView.alpha = 0.0
+            return
+        }
+
         UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseInOut]) {
             self.imageView.alpha = 1.0
             self.loadingView.alpha = 0.0
@@ -122,10 +133,13 @@ final class ThumbnailContainerView: UIView {
     }
 
     func showLoading() {
-        UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseInOut]) {
-            self.loadingView.alpha = 1.0
-            self.imageView.alpha = 0.0
-        }
+        // Switch to the loading state instantly - animating here fights with
+        // fast-arriving thumbnails and produces a visible flash
+        imageView.layer.removeAllAnimations()
+        loadingView.layer.removeAllAnimations()
+        loadingView.alpha = 1.0
+        imageView.alpha = 0.0
+        imageView.image = nil
     }
 
 }
@@ -144,8 +158,9 @@ extension VideoPlayerThumbnailView {
             loadTask?.cancel()
 
             // Check for cached thumbnail first (synchronous, non-blocking)
+            // No fade for cached images - they should be there "immediately"
             if let cachedThumbnail = ScrubberThumbnailCache.shared.loadThumbnailSync(for: assetIdentifier) {
-                container.showThumbnail(cachedThumbnail)
+                container.showThumbnail(cachedThumbnail, animated: false)
                 return
             }
 
