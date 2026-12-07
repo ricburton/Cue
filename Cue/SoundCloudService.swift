@@ -22,10 +22,8 @@ class SoundCloudService: ObservableObject {
     static let shared = SoundCloudService()
 
     private let clientID = "eghdP7g2b4pUId22Cv1St5Z51WVpEe5C"
-    private let clientSecret = "q2uKoP01teOpxTNqHtwgGtdogDqJMa9H"
+    private var clientSecret: String? { SecretsManager.shared.value(forKey: "SoundCloudClientSecret") }
     private let redirectURI = "cue://soundcloud/callback"
-    private let googleAPIKey = "AIzaSyDE9W-NPnOdlnRq4ZzFTOwOmzrBs1WL-fQ"
-    private let googleSearchEngineID = "c1e1166bf148d4301"
 
     @Published var isAuthenticated = false
     @Published var accessToken: String?
@@ -329,6 +327,10 @@ class SoundCloudService: ObservableObject {
         request.timeoutInterval = 30
 
         // Include PKCE code_verifier per OAuth 2.1 spec
+        guard let clientSecret else {
+            print("SoundCloud sign-in is not configured in this build.")
+            return false
+        }
         let parameters = [
             "grant_type": "authorization_code",
             "client_id": clientID,
@@ -416,6 +418,10 @@ class SoundCloudService: ObservableObject {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 30
 
+        guard let clientSecret else {
+            print("SoundCloud sign-in is not configured in this build.")
+            return false
+        }
         let parameters = [
             "grant_type": "refresh_token",
             "client_id": clientID,
@@ -1167,15 +1173,7 @@ class SoundCloudService: ObservableObject {
             }
         }
 
-        // If no artwork from SoundCloud, search Google Images
-        print("🔍 No artwork for '\(track.title)' - searching Google Images...")
-        return await searchGoogleImagesForArtwork(track: track)
-    }
-
-    private func searchGoogleImagesForArtwork(track: SoundCloudTrack) async -> UIImage? {
-        print("🔍 Starting artwork search for '\(track.title)'")
-
-        // Try to fetch from SoundCloud's CDN with different patterns first
+        // Fall back to SoundCloud's CDN, then let the caller show its placeholder.
         let cdnPatterns = [
             "https://i1.sndcdn.com/artworks-\(track.id)-t500x500.jpg",
             "https://i1.sndcdn.com/avatars-\(track.user?.id ?? 0)-t500x500.jpg"
@@ -1197,118 +1195,9 @@ class SoundCloudService: ObservableObject {
             }
         }
 
-        // Search Google Images using Custom Search API
-        // Try artist name first, then track title as fallback
-        var searchQueries: [String] = []
-        if let username = track.user?.username {
-            searchQueries.append("\(username) artist photo")
-        }
-        searchQueries.append("\(track.title) soundcloud music")
-
-        guard !searchQueries.isEmpty else {
-            print("⚠️ No search terms available")
-            return nil
-        }
-
-        for searchTerms in searchQueries {
-            guard let encodedQuery = searchTerms.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
-                print("⚠️ Failed to encode search query: '\(searchTerms)'")
-                continue
-            }
-
-            // Use Google Custom Search API with image type and format filters
-            let googleSearchURL = "https://www.googleapis.com/customsearch/v1?key=\(googleAPIKey)&cx=\(googleSearchEngineID)&q=\(encodedQuery)&searchType=image&imgType=photo&fileType=jpg,png&num=3"
-            print("🔍 Searching Google Images for: '\(searchTerms)'")
-
-            do {
-                guard let url = URL(string: googleSearchURL) else {
-                    print("⚠️ Invalid search URL")
-                    continue
-                }
-
-                let (data, response) = try await URLSession.shared.data(from: url)
-
-                if let httpResponse = response as? HTTPURLResponse {
-                    print("📡 Google API response status: \(httpResponse.statusCode)")
-
-                    // Log response for debugging
-                    if httpResponse.statusCode != 200 {
-                        if let responseString = String(data: data, encoding: .utf8) {
-                            print("📡 Google API error response: \(responseString)")
-                        }
-                        continue
-                    }
-                }
-
-                // Parse JSON response
-                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    // Check for API errors
-                    if let error = json["error"] as? [String: Any],
-                       let message = error["message"] as? String {
-                        print("⚠️ Google API error: \(message)")
-                        continue
-                    }
-
-                    if let items = json["items"] as? [[String: Any]] {
-                        print("🔍 Found \(items.count) image results from Google")
-
-                        // Try each result until we find a valid image
-                        for (index, item) in items.enumerated() {
-                            guard let imageLink = item["link"] as? String else { continue }
-
-                            // Skip SVG images (UIImage can't parse them)
-                            if imageLink.lowercased().hasSuffix(".svg") || imageLink.contains("image/svg") {
-                                print("⚠️ Skipping SVG image: \(imageLink)")
-                                continue
-                            }
-
-                            print("🔍 Trying image \(index + 1): \(imageLink)")
-
-                            // Download and validate the image
-                            if let imageURL = URL(string: imageLink) {
-                                do {
-                                    let (imageData, response) = try await URLSession.shared.data(from: imageURL)
-
-                                    // Check content type
-                                    if let httpResponse = response as? HTTPURLResponse,
-                                       let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type"),
-                                       contentType.contains("svg") {
-                                        print("⚠️ Skipping SVG content type: \(contentType)")
-                                        continue
-                                    }
-
-                                    if let image = UIImage(data: imageData) {
-                                        print("✅ Downloaded artwork from Google (size: \(image.size))")
-                                        if image.size.width >= 200 && image.size.height >= 200 {
-                                            return image
-                                        } else {
-                                            print("⚠️ Image too small (\(image.size)), trying next result")
-                                        }
-                                    }
-                                } catch {
-                                    print("⚠️ Failed to download image \(index + 1): \(error.localizedDescription)")
-                                }
-                            }
-                        }
-                        print("⚠️ No valid images in Google results for '\(searchTerms)'")
-                    } else {
-                        print("⚠️ No 'items' in Google response")
-                        if let jsonString = String(data: data, encoding: .utf8) {
-                            print("📡 Full response: \(jsonString.prefix(500))...")
-                        }
-                    }
-                } else {
-                    print("⚠️ Failed to parse Google response as JSON")
-                }
-            } catch {
-                print("⚠️ Google search request failed: \(error.localizedDescription)")
-            }
-        }
-
-        print("⚠️ No artwork found for '\(track.title)' after trying all methods")
         return nil
     }
-    
+
     func getStreamURL(for track: SoundCloudTrack) -> URL? {
         guard let streamURL = track.streamURL,
               let token = accessToken else {

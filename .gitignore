@@ -1,8 +1,11 @@
 # Xcode
 build/
 DerivedData/
+*.xcodeproj/
 *.xcuserstate
 *.xcuserdata/
+Local.xcconfig
+TestFlightExportOptions.plist
 
 # Secrets - NEVER commit these
 Cue/Secrets.plist
@@ -30,3 +33,10 @@ Pods/
 *.ipa
 *.dSYM.zip
 *.dSYM
+
+# Local provider state and credentials
+.wrangler/
+.media-state/
+.venv/
+__pycache__/
+Local.release.env

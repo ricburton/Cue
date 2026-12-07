@@ -223,7 +223,7 @@ struct YouTubePlayerView: UIViewRepresentable {
             """
 
             // Load without a base URL to avoid origin validation issues
-            webView.loadHTMLString(html, baseURL: nil)
+            SimulatorPlaybackPolicy.loadHTML(html, baseURL: nil, in: webView)
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

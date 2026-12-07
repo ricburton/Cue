@@ -70,6 +70,7 @@ struct AudioFileThumbnailView: View {
                 }
                 .frame(width: width, height: height)
                 .cornerRadius(12)
+                .overlay(alignment: .topTrailing) { LocalMediaBadge(audio: file).padding(6) }
 
                 // Title and artist
                 VStack(alignment: .leading, spacing: 2) {

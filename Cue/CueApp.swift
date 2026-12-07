@@ -10,6 +10,7 @@ import AVFoundation
 
 @main
 struct CueApp: App {
+    @UIApplicationDelegateAdaptor(CatalogBackgroundDelegate.self) private var backgroundDelegate
     init() {
         // Configure audio session for background playback
         configureAudioSession()

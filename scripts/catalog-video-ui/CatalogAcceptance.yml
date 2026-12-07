@@ -1,0 +1,24 @@
+include: [project.yml]
+name: CatalogAcceptance
+targets:
+  CatalogUITest:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources: [CatalogUITest]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.cue.catalogchecks
+        TEST_TARGET_NAME: Cue
+    dependencies:
+      - target: Cue
+schemes:
+  CatalogAcceptance:
+    build:
+      targets:
+        Cue: all
+        CatalogUITest: [test]
+    test:
+      config: Debug
+      targets: [CatalogUITest]

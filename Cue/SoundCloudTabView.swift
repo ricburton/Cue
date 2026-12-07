@@ -21,7 +21,6 @@ enum SoundCloudTab: String, CaseIterable {
         }
     }
 }
-
 struct SoundCloudTabView: View {
     @ObservedObject private var service = SoundCloudService.shared
     @State private var selectedTab: SoundCloudTab = .liked
@@ -86,25 +85,38 @@ struct SoundCloudTabView: View {
 
     var body: some View {
         NavigationStack {
-            mainContent
+            ZStack {
+                mainContent
+                    .zIndex(0)
+                if let track = selectedTrack {
+                    SoundCloudPlayerView(
+                        track: track,
+                        allTracks: allTracks,
+                        onDismiss: {
+                            withAnimation(.easeInOut(duration: 0.4)) {
+                                selectedTrack = nil
+                            }
+                            PlaybackStateManager.shared.clearState()
+                            print("🗑️ Cleared SoundCloud playback state on user dismiss")
+                        },
+                        onTrackChange: { newTrack in
+                            selectedTrack = newTrack
+                        }
+                    )
+                    .transition(
+                        .asymmetric(
+                            insertion: .scale(scale: 0.95, anchor: .center).combined(with: .opacity),
+                            removal: .opacity.combined(with: .scale(scale: 1.1, anchor: .center))
+                        )
+                    )
+                    .zIndex(1)
+                }
+            }
+            .animation(.easeInOut(duration: 0.4), value: selectedTrack)
             .navigationTitle("SoundCloud")
             .toolbar { toolbarContent }
             .sheet(isPresented: $showAuthView, onDismiss: handleAuthDismiss) {
                 SoundCloudAuthView()
-            }
-            .fullScreenCover(item: $selectedTrack) { track in
-                SoundCloudPlayerView(
-                    track: track,
-                    allTracks: allTracks,
-                    onDismiss: {
-                        selectedTrack = nil
-                        PlaybackStateManager.shared.clearState()
-                        print("🗑️ Cleared SoundCloud playback state on user dismiss")
-                    },
-                    onTrackChange: { newTrack in
-                        selectedTrack = newTrack
-                    }
-                )
             }
             .task(id: service.isAuthenticated) {
                 await handleAuthStateChange()

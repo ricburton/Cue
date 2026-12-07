@@ -9,6 +9,7 @@ import Foundation
 import UIKit
 
 enum AudioSourceType: String, Codable {
+    case catalog    // Public shared catalog, saved durably on first play
     case local      // On-device storage
     case files      // Files app (includes iCloud)
     case dropbox    // Dropbox via Files app
@@ -24,9 +25,11 @@ struct AudioFile: Codable, Identifiable, Equatable {
     let sourceType: AudioSourceType
     let importedAt: Date
     var artworkData: Data?
+    var catalogItem: CatalogMediaItem? = nil
 
     // Computed property to resolve URL from bookmark
     var fileURL: URL? {
+        if let item = catalogItem { return CatalogMediaTransfer.shared.localURL(for: item) ?? item.url }
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: fileBookmarkData,
@@ -64,6 +67,7 @@ struct AudioFile: Codable, Identifiable, Equatable {
 
     // Check if file is still accessible
     var isAccessible: Bool {
+        if catalogItem != nil { return true }
         guard let url = fileURL else { return false }
         return FileManager.default.fileExists(atPath: url.path)
     }

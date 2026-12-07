@@ -24,6 +24,10 @@ class VideoPlayerViewModel: ObservableObject {
     }
     @Published var isLoading = false  // Track loading state
 
+    private var unresolvedVideoIdentifiers = Set<String>()
+    private var applyingCatalog = false
+    private var catalogSubscription: AnyCancellable?
+    private var loadingSavedVideos = false
     private let imageManager = PHCachingImageManager()
     private let quickThumbnailSize = CGSize(width: 80, height: 80)
     private let regularThumbnailSize = CGSize(width: 150, height: 150)
@@ -36,11 +40,28 @@ class VideoPlayerViewModel: ObservableObject {
             isLoading = true  // Start in loading state if we have videos
         }
         loadSavedVideos()
+        catalogSubscription = MediaCatalogStore.shared.$items.sink { [weak self] items in
+            guard let self else { return }
+            self.applyingCatalog = true
+            self.videos = self.videos.filter { $0.catalogItem == nil } + items.filter { $0.kind == .video }.map(\.videoItem)
+            self.applyingCatalog = false
+        }
     }
     
     private func saveVideos() {
         // Save video identifiers to UserDefaults
-        let identifiers = videos.map { $0.id }
+        guard !loadingSavedVideos, !applyingCatalog else { return }
+        let imported = videos.filter { $0.catalogItem == nil }.map { $0.id }
+        // A recovered reference is now represented by a real item. Keeping it in
+        // the unresolved set would undo a later explicit removal in the picker.
+        unresolvedVideoIdentifiers.subtract(imported)
+        let existing = UserDefaults.standard.stringArray(forKey: savedVideosKey) ?? []
+        let identifiers = VideoLibraryPersistence.identifiers(
+            existing: existing,
+            imported: imported,
+            unresolved: unresolvedVideoIdentifiers
+        )
+        guard identifiers != existing else { return }
         UserDefaults.standard.set(identifiers, forKey: savedVideosKey)
     }
 
@@ -61,8 +82,10 @@ class VideoPlayerViewModel: ObservableObject {
             return
         }
 
+        loadingSavedVideos = true
         Task {
             let assets = fetchAssets(for: identifiers)
+            self.unresolvedVideoIdentifiers = Set(identifiers).subtracting(assets.keys)
 
             // Warm up the cache so subsequent thumbnail requests are faster
             if !assets.isEmpty {
@@ -105,8 +128,9 @@ class VideoPlayerViewModel: ObservableObject {
             
             // Show videos immediately (sorted by duration) - no thumbnails yet
             await MainActor.run {
-                self.videos = quickVideos.sorted { $0.duration > $1.duration }
+                self.videos = quickVideos.sorted { $0.duration > $1.duration } + MediaCatalogStore.shared.items.filter { $0.kind == .video }.map(\.videoItem)
                 self.isLoading = false  // Done loading basic info
+                self.loadingSavedVideos = false
             }
             
             // STEP 1.5: Load thumbnails lazily with limited concurrency
@@ -149,9 +173,11 @@ class VideoPlayerViewModel: ObservableObject {
                         pendingUpdates.removeAll()
 
                         await MainActor.run {
+                            // One assignment per batch: each write to `videos` publishes and runs its didSet save.
+                            var updated = self.videos
                             for update in updates {
-                                if let videoIndex = self.videos.firstIndex(where: { $0.id == update.identifier }) {
-                                    let existingVideo = self.videos[videoIndex]
+                                if let videoIndex = updated.firstIndex(where: { $0.id == update.identifier }) {
+                                    let existingVideo = updated[videoIndex]
                                     if existingVideo.thumbnail == nil {
                                         let updatedVideo = VideoItem(
                                             id: existingVideo.id,
@@ -161,10 +187,11 @@ class VideoPlayerViewModel: ObservableObject {
                                             duration: existingVideo.duration,
                                             assetIdentifier: existingVideo.assetIdentifier
                                         )
-                                        self.videos[videoIndex] = updatedVideo
+                                        updated[videoIndex] = updatedVideo
                                     }
                                 }
                             }
+                            self.videos = updated
                         }
                     }
 
@@ -191,9 +218,11 @@ class VideoPlayerViewModel: ObservableObject {
                 // Apply any remaining updates
                 if !pendingUpdates.isEmpty {
                     await MainActor.run {
+                        // One assignment per batch: each write to `videos` publishes and runs its didSet save.
+                        var updated = self.videos
                         for update in pendingUpdates {
-                            if let videoIndex = self.videos.firstIndex(where: { $0.id == update.identifier }) {
-                                let existingVideo = self.videos[videoIndex]
+                            if let videoIndex = updated.firstIndex(where: { $0.id == update.identifier }) {
+                                let existingVideo = updated[videoIndex]
                                 if existingVideo.thumbnail == nil {
                                     let updatedVideo = VideoItem(
                                         id: existingVideo.id,
@@ -203,10 +232,11 @@ class VideoPlayerViewModel: ObservableObject {
                                         duration: existingVideo.duration,
                                         assetIdentifier: existingVideo.assetIdentifier
                                     )
-                                    self.videos[videoIndex] = updatedVideo
+                                    updated[videoIndex] = updatedVideo
                                 }
                             }
                         }
+                        self.videos = updated
                     }
                 }
             }
@@ -488,4 +518,3 @@ class VideoPlayerViewModel: ObservableObject {
         }
     }
 }
-

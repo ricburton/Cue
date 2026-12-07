@@ -522,9 +522,7 @@ struct YouTubeMixPlayerView: View {
     }
 
     private func updateNowPlayingInfo() {
-        var nowPlayingInfo = [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyTitle] = video.title
-        nowPlayingInfo[MPMediaItemPropertyArtist] = video.channelTitle
+        var nowPlayingInfo = NowPlayingMetadata.info(title: video.title, artist: video.channelTitle)
         nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0

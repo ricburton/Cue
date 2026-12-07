@@ -111,10 +111,10 @@ struct AudioTabView: View {
                     file: file,
                     allFiles: service.audioFiles,
                     onDismiss: {
-                        selectedFile = nil
+                        selectFile(nil)
                     },
                     onFileChange: { newFile in
-                        selectedFile = newFile
+                        selectFile(newFile)
                     }
                 )
             }
@@ -148,10 +148,15 @@ struct AudioTabView: View {
                 }
             }
         }
-        .onChange(of: shouldRestorePlayback) { _, newValue in
-            if newValue, let state = restoredState, state.source == .audioFile {
-                restorePlayback(state: state)
-            }
+        .onAppear {
+            // Continue can set the intent before this lazy tab is mounted.
+            restorePlaybackIfRequested()
+        }
+        .onChange(of: service.audioFiles) { _, _ in
+            restorePlaybackIfRequested()
+        }
+        .onChange(of: shouldRestorePlayback) { _, _ in
+            restorePlaybackIfRequested()
         }
     }
 
@@ -180,7 +185,7 @@ struct AudioTabView: View {
                             width: itemWidth,
                             height: itemHeight
                         ) {
-                            selectedFile = file
+                            selectFile(file)
                         }
                         .contextMenu {
                             Button(role: .destructive) {
@@ -199,11 +204,23 @@ struct AudioTabView: View {
 
     // MARK: - Playback Restoration
 
+    private func selectFile(_ file: AudioFile?) {
+        restoredState = nil
+        shouldRestorePlayback = false
+        selectedFile = file
+    }
+
+    private func restorePlaybackIfRequested() {
+        if shouldRestorePlayback, let state = restoredState, state.source == .audioFile {
+            restorePlayback(state: state)
+        }
+    }
+
     private func restorePlayback(state: PlaybackState) {
         // Find the audio file by identifier
         guard let file = service.audioFiles.first(where: { $0.id == state.identifier }) else {
             print("AudioTabView: Could not find file to restore: \(state.identifier)")
-            shouldRestorePlayback = false
+            if !state.identifier.hasPrefix("catalog:") { shouldRestorePlayback = false }
             return
         }
 

@@ -1,0 +1,62 @@
+[
+  {
+    "sha256": "75694eccc00f81ca1ef9d9ef987d495d0e99171f6c957e04191f2c06f63f88e3",
+    "byteSize": 464707200,
+    "originalSHA256": "0b4b8ee71d6277d613b4e6ac8e227d6eddf83b457b21672bf4bb7980ee0d52dc",
+    "originalByteSize": 235028893
+  },
+  {
+    "sha256": "2084785d32694731c52deaed933f44480d213991744768fe15bbeaf3ab0af3ad",
+    "byteSize": 1483746581,
+    "originalSHA256": "1c2b746077d4c4403f1130b3dd7e1a63f98a31dbf956f629d56e8c32b46a04cd",
+    "originalByteSize": 1935808780
+  },
+  {
+    "sha256": "132eac2f2d18f19471ec572b5e641bd68aabd925b1f9de3b35946f2ff81a3486",
+    "byteSize": 592483372,
+    "originalSHA256": "4802c83007f60ee59c889e1855d410f3fdf11ffb3bdf172e65ae72170a9489fa",
+    "originalByteSize": 987460580
+  },
+  {
+    "sha256": "85cb54e69d2a465ee88be9b13b6e92e1157f49acdcb2e1e9f103190ddab25ba3",
+    "byteSize": 2010735712,
+    "originalSHA256": "af4009a788c281903a989df7e864de5c089dcf09c030142aa66a27123d159a6d",
+    "originalByteSize": 1798237656
+  },
+  {
+    "sha256": "5e06ffd66e8308894d066a8ca1deb7875e5af4af28bc0f9b6b334f7215a83779",
+    "byteSize": 468960238,
+    "originalSHA256": "8eb1d034f682e395935cee08bc3f36a96c9921ad1958029f9cb811423f789d00",
+    "originalByteSize": 275469695
+  },
+  {
+    "sha256": "3aef1f2d86a8bc186ac80d637e502a1426bb7895b075e5d6e1d2e3cd92e3e0af",
+    "byteSize": 444555315,
+    "originalSHA256": "7712c949be73852f8d47c43210437a5a0ac14d5b733fc01e2d89f1e4781e82c9",
+    "originalByteSize": 273756981
+  },
+  {
+    "sha256": "f945562875bf86f4cd6e4777a781829961b483838a8613763cca99ea606a69e9",
+    "byteSize": 1229638768,
+    "originalSHA256": "3ad5d02b1b7c987ff2b472ab6efa6ce3fa59669fd7ec61d82f4d346bea81ca77",
+    "originalByteSize": 860027628
+  },
+  {
+    "sha256": "7e7472486e771d7f9c63fbdc2df8d47f34ffeff772b073b4274aceeae447436c",
+    "byteSize": 564582135,
+    "originalSHA256": "152e627e34e2502d6a211d61835d90a12a05643f3f624bd5b8132ae40d968f00",
+    "originalByteSize": 444724242
+  },
+  {
+    "sha256": "35815cb417b259049e08f2943c8bb7ea06f9179f3f247bbaaa6663421c53d3b7",
+    "byteSize": 1732689700,
+    "originalSHA256": "2183f6b9e9fc7803f38ac67d77d89658ec3e03dadb2b4a07c68910cb6ed7bcbc",
+    "originalByteSize": 2464486072
+  },
+  {
+    "sha256": "f3c33e060736e21c54c420809990ffdf825b80ca42626f55acbb8ce0f58bd165",
+    "byteSize": 2525344720,
+    "originalSHA256": "4df8701061bc68b7ce57ced08a314506784e5ebe4d6c9380d9c112d5812ac77f",
+    "originalByteSize": 4609380922
+  }
+]

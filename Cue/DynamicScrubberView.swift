@@ -9,7 +9,7 @@ import SwiftUI
 import AVFoundation
 
 struct DynamicScrubberView: View {
-    let assetIdentifier: String
+    let imageSource: VideoImageSource
     let duration: TimeInterval
     @Binding var currentTime: TimeInterval
     let bookmarks: [VideoBookmark]
@@ -133,9 +133,7 @@ struct DynamicScrubberView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
-        .onAppear {
-            loadThumbnails()
-        }
+        .task(id: imageSource.contentIdentifier) { await loadThumbnails() }
     }
 
     private func heartPosition(for bookmark: VideoBookmark, in geometry: GeometryProxy) -> CGFloat {
@@ -181,32 +179,15 @@ struct DynamicScrubberView: View {
         }
     }
 
-    private func loadThumbnails() {
-        Task {
-            let cache = VideoThumbnailCache.shared
-
-            // Generate thumbnails every 15 minutes (900 seconds)
-            let thumbnailInterval: TimeInterval = 900
-            let thumbnailCount = max(1, Int(ceil(duration / thumbnailInterval)))
-
-            var timestamps: [TimeInterval] = []
-            for i in 0..<thumbnailCount {
-                let timestamp = min(Double(i) * thumbnailInterval, duration)
-                timestamps.append(timestamp)
-            }
-
-            await MainActor.run {
-                self.thumbnails = timestamps.map { (timestamp: $0, image: nil) }
-            }
-
-            for (index, timestamp) in timestamps.enumerated() {
-                let thumbnail = await cache.thumbnail(for: assetIdentifier, at: timestamp)
-                await MainActor.run {
-                    if index < self.thumbnails.count {
-                        self.thumbnails[index] = (timestamp: timestamp, image: thumbnail)
-                    }
-                }
-            }
+    private func loadThumbnails() async {
+        let cache = VideoThumbnailCache.shared
+        let count = max(1, Int(ceil(duration / 900)))
+        let timestamps = (0..<count).map { min(Double($0) * 900, duration) }
+        thumbnails = timestamps.map { (timestamp: $0, image: nil) }
+        for (index, timestamp) in timestamps.enumerated() {
+            let image = await cache.thumbnail(for: imageSource, at: timestamp)
+            guard !Task.isCancelled else { return }
+            if thumbnails.indices.contains(index) { thumbnails[index] = (timestamp, image) }
         }
     }
 }

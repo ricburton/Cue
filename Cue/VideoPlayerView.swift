@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import PhotosUI
 import AVKit
 import Photos
@@ -21,6 +22,8 @@ class VideoPlayerManager {
     private init() {}
     
     func setCurrentPlayer(_ player: AVPlayer?) {
+        // A video takes over from a mix still playing in the background.
+        if player != nil { NowPlayingSession.shared.stop() }
         // Stop previous player if exists
         if let previousPlayer = currentPlayer, previousPlayer !== player {
             previousPlayer.pause()
@@ -34,11 +37,23 @@ class VideoPlayerManager {
         currentPlayer?.replaceCurrentItem(with: nil)
         currentPlayer = nil
     }
+
+    func isCurrentPlayer(_ player: AVPlayer) -> Bool {
+        currentPlayer === player
+    }
+
+    @discardableResult
+    func stopCurrentPlayer(ifMatching player: AVPlayer) -> Bool {
+        guard currentPlayer === player else { return false }
+        stopCurrentPlayer()
+        return true
+    }
 }
 
 struct VideoPlayerView: View {
-    @StateObject private var viewModel = VideoPlayerViewModel()
+    @ObservedObject private var viewModel: VideoPlayerViewModel
     @State private var selectedVideo: VideoItem?
+    @State private var pendingRestorationID: UUID?
     @State private var showVideoPicker = false
     @State private var showPlusButton = true
     @State private var isDismissing = false
@@ -47,7 +62,8 @@ struct VideoPlayerView: View {
     @Binding var shouldRestorePlayback: Bool
     @Binding var restoredState: PlaybackState?
 
-    init(shouldRestorePlayback: Binding<Bool> = .constant(false), restoredState: Binding<PlaybackState?> = .constant(nil)) {
+    init(viewModel: VideoPlayerViewModel = VideoPlayerViewModel(), shouldRestorePlayback: Binding<Bool> = .constant(false), restoredState: Binding<PlaybackState?> = .constant(nil)) {
+        self.viewModel = viewModel
         self._shouldRestorePlayback = shouldRestorePlayback
         self._restoredState = restoredState
     }
@@ -88,7 +104,6 @@ struct VideoPlayerView: View {
                         let screenHeight = geometry.size.height
                         let padding: CGFloat = 12
                         let spacing: CGFloat = 6
-                        let _ = print("📹 VideoPlayerView: Showing video grid with \(viewModel.videos.count) videos")
                         let itemHeight = screenHeight * 0.15 // 15% of screen height
                         let totalPadding = padding * 2 + spacing
                         let itemWidth = (screenWidth - totalPadding) / 2
@@ -102,9 +117,10 @@ struct VideoPlayerView: View {
                                     VideoThumbnailView(
                                         video: video,
                                         width: itemWidth,
-                                        height: itemHeight
+                                        height: itemHeight,
+                                        isCovered: selectedVideo != nil
                                     ) {
-                                        selectedVideo = video
+                                        selectVideo(video)
                                         // Hide plus button after fade-in animation completes
                                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                                             showPlusButton = false
@@ -142,7 +158,7 @@ struct VideoPlayerView: View {
                         namespace: videoNamespace,
                         isDismissing: $isDismissing,
                         onDismiss: {
-                            self.selectedVideo = nil
+                            self.selectVideo(nil)
                             self.isDismissing = false
                             // Show plus button immediately when dismissed
                             self.showPlusButton = true
@@ -151,11 +167,12 @@ struct VideoPlayerView: View {
                             print("🗑️ Cleared playback state on user dismiss")
                         },
                         onVideoEnd: { currentVideo in
+                            guard CuePreferences.autoplayNext else { return }
                             // Find current video index
                             if let currentIndex = viewModel.videos.firstIndex(where: { $0.id == currentVideo.id }) {
                                 // Get next video index (loop back to start if last)
                                 let nextIndex = (currentIndex + 1) % viewModel.videos.count
-                                self.selectedVideo = viewModel.videos[nextIndex]
+                                self.selectVideo(viewModel.videos[nextIndex])
                                 // Hide plus button after fade-in animation completes
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                                     self.showPlusButton = false
@@ -184,21 +201,55 @@ struct VideoPlayerView: View {
                     restoreVideoPlayback(state: state)
                 }
             }
+            .onChange(of: shouldRestorePlayback) { _, shouldRestore in
+                if shouldRestore, !viewModel.isLoading, let state = restoredState, state.source == .video {
+                    restoreVideoPlayback(state: state)
+                }
+            }
+            .onAppear {
+                if shouldRestorePlayback, !viewModel.isLoading, let state = restoredState, state.source == .video {
+                    restoreVideoPlayback(state: state)
+                }
+            }
         }
+    }
+
+    private func selectVideo(_ video: VideoItem?) {
+        // A user's selection, dismissal, or advancing player supersedes a queued restore.
+        pendingRestorationID = nil
+        restoredState = nil
+        shouldRestorePlayback = false
+        selectedVideo = video
     }
 
     private func restoreVideoPlayback(state: PlaybackState) {
         // Find the video with the matching asset identifier
-        guard let video = viewModel.videos.first(where: { $0.assetIdentifier == state.identifier }) else {
+        guard let video = viewModel.videos.first(where: { $0.assetIdentifier == state.identifier || $0.id == state.identifier }) else {
             print("⚠️ Could not find video with identifier: \(state.identifier)")
-            shouldRestorePlayback = false
+            if !state.identifier.hasPrefix("catalog:") { shouldRestorePlayback = false }
             return
         }
 
         print("✅ Restoring video playback: \(video.name) at \(state.position)s")
 
+        // Consume once even when shared-library loading and restoration arrive together.
+        shouldRestorePlayback = false
+        let restorationID = UUID()
+        pendingRestorationID = restorationID
+        let selectedID = selectedVideo?.id
         // Select the video to start playback
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            // ContentView clears this state when a library selection or deep link wins.
+            // A later restore or local player action must also invalidate this callback.
+            guard self.pendingRestorationID == restorationID,
+                  let currentState = self.restoredState,
+                  currentState.source == state.source,
+                  currentState.identifier == state.identifier,
+                  currentState.timestamp == state.timestamp,
+                  currentState.position == state.position,
+                  currentState.wasPlaying == state.wasPlaying,
+                  self.selectedVideo?.id == selectedID else { return }
+            self.pendingRestorationID = nil
             self.selectedVideo = video
             self.shouldRestorePlayback = false
 
@@ -212,10 +263,33 @@ struct VideoPlayerView: View {
 
 // ShimmerView struct removed - no longer using gradients
 
+/// Caps how many grid previews decode at once (long mixes are often 4K).
+@MainActor
+final class GridPreviewSlots {
+    static let shared = GridPreviewSlots()
+    private let limit = 6
+    private var active = Set<String>()
+    /// Fires when a slot frees so cells that missed out can start.
+    let released = PassthroughSubject<Void, Never>()
+
+    func acquire(_ id: String) -> Bool {
+        if active.contains(id) { return true }
+        guard active.count < limit else { return false }
+        active.insert(id)
+        return true
+    }
+
+    func release(_ id: String) {
+        if active.remove(id) != nil { released.send() }
+    }
+}
+
 struct VideoThumbnailView: View {
     let video: VideoItem
     let width: CGFloat
     let height: CGFloat
+    /// The full-screen player is drawn over the grid; covered cells must not keep decoding.
+    var isCovered = false
     let onTap: () -> Void
     @State private var shouldLoadVideoPreview = false
     @State private var previewURL: URL?
@@ -223,12 +297,23 @@ struct VideoThumbnailView: View {
     @State private var previewPlayer: AVPlayer?
     @State private var loopObserver: NSObjectProtocol?
     @State private var generationTask: Task<Void, Never>?
+    /// A ready preview that couldn't get a decode slot; started when one frees.
+    @State private var waitingPreviewURL: URL?
+    /// Background audio keeps the app running; muted previews must not decode off screen.
+    @Environment(\.scenePhase) private var scenePhase
+    /// Live flag for escaping callbacks: `isCovered` and `scenePhase` are copied into a
+    /// closure's view value and go stale, but @State storage is shared.
+    @State private var previewAllowed = true
 
     var body: some View {
         Button(action: onTap) {
             ZStack {
                 // Show static thumbnail first (immediate display)
-                if let thumbnail = video.thumbnail {
+                if let item = video.catalogItem {
+                    CatalogArtworkView(item: item, refresh: 0)
+                        .frame(width: width, height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else if let thumbnail = video.thumbnail {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
@@ -252,55 +337,75 @@ struct VideoThumbnailView: View {
 
             }
             .frame(width: width, height: height)
+            .overlay(alignment: .bottomLeading) {
+                if let item = video.catalogItem {
+                    Text(item.title)
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                        .padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.black.opacity(0.68))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .topTrailing) { LocalMediaBadge(video: video).padding(6) }
             .contentShape(Rectangle())
             .onAppear {
+                previewAllowed = !isCovered && scenePhase == .active
+                guard video.catalogItem == nil else { return }
                 shouldLoadVideoPreview = true
-                loadAndPlayPreview()
+                if !isCovered { loadAndPlayPreview() }
             }
             .onDisappear {
                 shouldLoadVideoPreview = false
                 stopPreview()
             }
+            .onChange(of: isCovered) { _, covered in
+                previewAllowed = !covered && scenePhase == .active
+                if covered { stopPreview() }
+                else if shouldLoadVideoPreview { loadAndPlayPreview() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                previewAllowed = phase == .active && !isCovered
+                if phase != .active { stopPreview() }
+                else if shouldLoadVideoPreview, !isCovered { loadAndPlayPreview() }
+            }
+            .onReceive(GridPreviewSlots.shared.released) {
+                if let url = waitingPreviewURL, shouldLoadVideoPreview, !isCovered, !isPlayingPreview { startPlaying(url: url) }
+            }
         }
         .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel(video.catalogItem?.title ?? video.name)
+        .accessibilityIdentifier("video.item.\(video.id)")
     }
 
     private func loadAndPlayPreview() {
         guard let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) else {
-            print("⚠️ VideoThumbnailView: No asset identifier for video \(video.name)")
             return
         }
 
-        print("📹 VideoThumbnailView: loadAndPlayPreview for \(assetIdentifier)")
 
         // Check if preview already exists AND file actually exists on disk
         if let url = VideoPreviewCache.shared.getPreviewURL(for: assetIdentifier),
            FileManager.default.fileExists(atPath: url.path) {
-            print("📹 VideoThumbnailView: Found cached preview at \(url.lastPathComponent)")
             startPlaying(url: url)
         } else {
-            print("📹 VideoThumbnailView: No cached preview, generating...")
             // Generate preview in background with cancellation support
             generatePreview(for: assetIdentifier)
         }
     }
 
     private func generatePreview(for assetIdentifier: String) {
-        print("📹 VideoThumbnailView: Starting preview generation for \(assetIdentifier)")
         generationTask = Task { @MainActor in
             await withCheckedContinuation { continuation in
                 VideoPreviewCache.shared.generatePreview(for: assetIdentifier) { [self] url in
                     continuation.resume()
                     // Check if task was cancelled or view disappeared
                     guard !Task.isCancelled, self.shouldLoadVideoPreview else {
-                        print("📹 VideoThumbnailView: Preview cancelled or view gone for \(assetIdentifier)")
                         return
                     }
                     guard let url = url else {
-                        print("⚠️ VideoThumbnailView: Preview generation returned nil for \(assetIdentifier)")
                         return
                     }
-                    print("📹 VideoThumbnailView: Preview ready at \(url.lastPathComponent)")
                     self.startPlaying(url: url)
                 }
             }
@@ -310,7 +415,6 @@ struct VideoThumbnailView: View {
     private func startPlaying(url: URL) {
         // Verify file exists before trying to play
         guard FileManager.default.fileExists(atPath: url.path) else {
-            print("⚠️ Preview file doesn't exist: \(url.path)")
             // Try to regenerate the preview
             if let assetIdentifier = video.assetIdentifier ?? (video.url.scheme == "placeholder" ? video.id : nil) {
                 // Delete the broken cache entry and regenerate
@@ -321,13 +425,11 @@ struct VideoThumbnailView: View {
         }
 
         // Don't restart if already playing
-        guard !isPlayingPreview else {
-            print("📹 VideoThumbnailView: Already playing preview")
-            return
-        }
+        guard !isPlayingPreview, previewAllowed, shouldLoadVideoPreview else { return }
+        guard GridPreviewSlots.shared.acquire(video.id) else { waitingPreviewURL = url; return }
+        waitingPreviewURL = nil
 
-        print("📹 VideoThumbnailView: Creating player for \(url.lastPathComponent)")
-        let player = AVPlayer(url: url)
+        let player = CuePlaybackPlayer(url: url)
         player.isMuted = true
         player.actionAtItemEnd = .none
 
@@ -347,7 +449,6 @@ struct VideoThumbnailView: View {
 
         // Start playback first, then animate in
         player.play()
-        print("📹 VideoThumbnailView: Player started, setting isPlayingPreview = true")
 
         withAnimation(.easeIn(duration: 0.3)) {
             self.isPlayingPreview = true
@@ -370,6 +471,8 @@ struct VideoThumbnailView: View {
         previewPlayer = nil
         previewURL = nil
         isPlayingPreview = false
+        waitingPreviewURL = nil
+        GridPreviewSlots.shared.release(video.id)
     }
 
     private func formatDuration(_ duration: TimeInterval) -> String {
@@ -541,17 +644,39 @@ struct VideoPlayerExpandedView: View {
     @Binding var isDismissing: Bool
     let onDismiss: () -> Void
     let onVideoEnd: (VideoItem) -> Void
+    var isExperiment = false
+    var experimentStyle: Binding<VideoExperimentStyle>?
+    /// Switches the experiment to another mix after saving this one's position.
+    var onSelectVideo: ((VideoItem) -> Void)? = nil
+    // Library presents a native cover; it owns the slide and final removal.
+    var usesSystemDismissal = false
+    /// Block-based observers must be removed by token (`removeObserver(self)` does nothing for a
+    /// struct), or every open leaks handlers that keep old player state alive.
+    @State private var sessionObservers = NotificationObserverBag()
+    @State private var itemObservers = NotificationObserverBag()
+    @State private var dismissalRequested = false
     @State private var player: AVPlayer?
+    @State private var catalogPreparationTask: Task<Void, Never>?
+    @State private var preparationGeneration = UUID()
+    @State private var preparationWatchdog: Task<Void, Never>?
     @State private var playerItem: AVPlayerItem?
     @State private var timeObserver: Any?
     @State private var observer: PlayerObserver?
     @State private var observerAdded = false
     @State private var rateObserver: NSKeyValueObservation?
     @State private var isPlaying = false
+    @State private var showTracklistImport = false
+    @State private var trackID: TrackIDState?
+    @State private var trackIDTask: Task<Void, Never>?
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isDragging = false
     @State private var isSeeking = false
+    @State private var retryStatusObserver: NSKeyValueObservation?
+    @State private var retrySeekPosition: Double?
+    @State private var retryGeneration = UUID()
+    @State private var seekWatchdog: Task<Void, Never>?
+    @State private var seekError: String?
     @State private var wasPlayingBeforeBackground = false
     @State private var userPausedFromLockScreen = false
     @State private var userIntentionallyPaused = false // Track explicit user pause to prevent auto-resume conflicts
@@ -563,15 +688,130 @@ struct VideoPlayerExpandedView: View {
     @State private var shouldAutoPlayNext = false
     @State private var loadingError: String?
     @State private var isLoadingVideo = true
+    @State private var setupTask: Task<Void, Never>?
+    @State private var setupGeneration = UUID()
+    @State private var seekGeneration = UUID()
+    @State private var isVisible = false
 
     // Bookmark state
     @StateObject private var bookmarkManager = BookmarkManager.shared
     @State private var isBookmarked = false
     @State private var hideBookmarkControlsOnRestore = false
+    private let bookmarkSegmentDuration: TimeInterval = 300
 
     // Computed property for asset identifier
     private var assetIdentifier: String {
         video.assetIdentifier ?? video.id
+    }
+
+    // MARK: - Track ID
+
+    /// "What's this track?" on the video's saved file at the playhead (as in the audio player).
+    private func identifyVideoTrack() {
+        let localURL = video.catalogItem.map { CatalogMediaTransfer.shared.localURL(for: $0) }
+            ?? (player?.currentItem?.asset as? AVURLAsset)?.url
+        guard let url = localURL, url.isFileURL else {
+            showVideoTrackID(.message("Only videos saved on this iPhone can be identified."), for: 4)
+            return
+        }
+        let time = currentTime
+        trackIDTask?.cancel()
+        trackID = .listening
+        trackIDTask = Task {
+            let outcome = await TrackIdentifier.identify(url: url, at: time)
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .match(let match): showVideoTrackID(.found(match, at: time), for: 20)
+            case .noMatch: showVideoTrackID(.message("No match here. Try again in a moment."), for: 4)
+            case .serviceUnavailable: showVideoTrackID(.message("Track ID needs ShazamKit switched on for Cue."), for: 5)
+            case .failed(let reason): showVideoTrackID(.message(reason), for: 4)
+            }
+        }
+    }
+
+    private func showVideoTrackID(_ state: TrackIDState, for seconds: Double) {
+        trackIDTask?.cancel()
+        trackID = state
+        trackIDTask = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, trackID == state else { return }
+            trackID = nil
+        }
+    }
+
+    private func dismissVideoTrackID() {
+        trackIDTask?.cancel()
+        trackID = nil
+    }
+
+    /// Hearts the point and names it after the track (never replacing a name you gave).
+    private func saveIdentifiedVideoTrack() {
+        guard case .found(let match, let time) = trackID else { return }
+        let identifier = video.catalogItem?.libraryID ?? assetIdentifier
+        let moment = bookmarkManager.addBookmark(videoIdentifier: identifier, timestamp: time)
+        let existing = moment.flatMap { bookmarkManager.name(for: $0) }
+        if let moment, existing == nil {
+            bookmarkManager.setName([match.artist, match.title].compactMap { $0 }.joined(separator: " – "), for: moment)
+        }
+        updateBookmarkState()
+        if let existing { showVideoTrackID(.message("Already saved here as “\(existing)”"), for: 3) } else { dismissVideoTrackID() }
+    }
+
+    /// Where the current track ends (the next named moment), for the sleep timer's "End of This Track".
+    private var videoTrackEnd: (identifier: String, time: TimeInterval)? {
+        let identifier = video.catalogItem?.libraryID ?? assetIdentifier
+        return bookmarkManager.namedMoments(for: identifier)
+            .first { $0.moment.timestamp > currentTime + 1 }
+            .map { (identifier, $0.moment.timestamp) }
+    }
+
+    /// Named moments as a tracklist: the one playing now, tap for the list (as in the audio player).
+    private var videoTracklistMenu: some View {
+        let identifier = video.catalogItem?.libraryID ?? assetIdentifier
+        let tracklist = bookmarkManager.namedMoments(for: identifier)
+        let now = tracklist.last { $0.moment.timestamp <= currentTime + 0.5 }
+        return Menu {
+            ForEach(tracklist, id: \.moment.id) { entry in
+                Button { seekToTime(entry.moment.timestamp) } label: {
+                    if entry.moment.id == now?.moment.id {
+                        Label("\(MiniPlayerView.clock(entry.moment.timestamp))  \(entry.name)", systemImage: "checkmark")
+                    } else {
+                        Text("\(MiniPlayerView.clock(entry.moment.timestamp))  \(entry.name)")
+                    }
+                }
+            }
+            Divider()
+            if let text = bookmarkManager.tracklistText(videoIdentifier: identifier, title: video.catalogItem?.title ?? video.name) {
+                ShareLink(item: text) { Label("Share Tracklist", systemImage: "square.and.arrow.up") }
+            }
+            Button { showTracklistImport = true } label: { Label("Paste Tracklist…", systemImage: "list.bullet.clipboard") }
+            if bookmarkManager.momentCount(for: identifier) >= 2 {
+                if HighlightsMode.shared.isOn(for: identifier) {
+                    Button { HighlightsMode.shared.stop() } label: { Label("Stop Highlights", systemImage: "sparkles") }
+                } else {
+                    Button {
+                        if let start = HighlightsMode.shared.start(identifier: identifier, at: currentTime) { seekToTime(start) }
+                    } label: { Label("Play Highlights (45 s of each moment)", systemImage: "sparkles") }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: HighlightsMode.shared.isOn(for: identifier) ? "sparkles" : "music.note")
+                Text(now?.name ?? (HighlightsMode.shared.isOn(for: identifier) ? "Highlights" : "Tracklist")).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+            }
+            .font(.system(size: 13, weight: .semibold, design: .rounded))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(Capsule().fill(.ultraThinMaterial).opacity(0.8))
+            .frame(maxWidth: 220, alignment: .leading)
+        }
+        .accessibilityLabel(now.map { "Now playing: \($0.name). Tracklist" } ?? "Tracklist")
+    }
+
+    /// Sound Check volume for this video (catalog mixes are measured under their catalog ID).
+    private var soundCheckVolume: Float {
+        SoundCheck.volume(for: video.catalogItem?.libraryID ?? assetIdentifier)
     }
 
     // Static variable to track if next video should auto-play (shared across view instances)
@@ -593,6 +833,54 @@ struct VideoPlayerExpandedView: View {
     }
     
     var body: some View {
+        Group {
+            if isExperiment {
+                VideoExperimentPlayerLayout(
+                    style: experimentStyle ?? .constant(.tiles),
+                    video: video,
+                    player: player,
+                    duration: duration,
+                    currentTime: currentTime,
+                    isPlaying: isPlaying,
+                    isLoading: isLoadingVideo,
+                    loadingError: loadingError,
+                    bookmarks: bookmarkManager.bookmarks(for: assetIdentifier),
+                    onSeek: { timestamp in
+                        isSeeking = true
+                        currentTime = timestamp
+                        seekToTime(timestamp)
+                    },
+                    onPlayPause: togglePlayPause,
+                    onToggleBookmark: {
+                        if bookmarkManager.hasBookmark(videoIdentifier: assetIdentifier, timestamp: currentTime) {
+                            bookmarkManager.removeBookmark(videoIdentifier: assetIdentifier, timestamp: currentTime)
+                        } else {
+                            bookmarkManager.addBookmark(videoIdentifier: assetIdentifier, timestamp: currentTime)
+                        }
+                        updateBookmarkState()
+                    },
+                    onDeleteBookmark: { bookmarkManager.removeBookmark($0) },
+                    onRetry: {
+                        retryCatalogPlayback()
+                    },
+                    onChooseMix: {
+                        saveVideoPlaybackState()
+                        PlaybackStateManager.shared.saveImmediately()
+                        stopPlayerImmediately()
+                        onDismiss()
+                    },
+                    library: allVideos,
+                    onSelectVideo: { next in
+                        guard next.id != video.id else { return }
+                        saveVideoPlaybackState()
+                        PlaybackStateManager.shared.saveImmediately()
+                        stopPlayerImmediately()
+                        onSelectVideo?(next)
+                    }
+                )
+                .statusBar(hidden: true)
+                .toolbar(.visible, for: .tabBar)
+            } else {
         GeometryReader { screenGeometry in
             ZStack {
                 // Blurred background
@@ -622,9 +910,7 @@ struct VideoPlayerExpandedView: View {
                                     .foregroundColor(.white)
                                     .multilineTextAlignment(.center)
                                 Button("Retry") {
-                                    loadingError = nil
-                                    isLoadingVideo = true
-                                    setupPlayer()
+                                    retryCatalogPlayback()
                                 }
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 20)
@@ -680,9 +966,10 @@ struct VideoPlayerExpandedView: View {
                     // PORTRAIT LAYOUT: Original VStack layout
                     VStack(spacing: 0) {
                         // Video player container
-                        ZStack {
+                        ZStack(alignment: .bottom) {
                             if let videoPlayer = player {
                                 CustomVideoPlayerView(player: videoPlayer)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .padding(.top, 8)  // Ensure video doesn't hit dynamic island
                             } else if let error = loadingError {
@@ -694,9 +981,7 @@ struct VideoPlayerExpandedView: View {
                                         .foregroundColor(.white)
                                         .multilineTextAlignment(.center)
                                     Button("Retry") {
-                                        loadingError = nil
-                                        isLoadingVideo = true
-                                        setupPlayer()
+                                        retryCatalogPlayback()
                                     }
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 20)
@@ -710,9 +995,46 @@ struct VideoPlayerExpandedView: View {
                                     .tint(.white)
                             }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-
-                        Spacer()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .overlay(alignment: .topTrailing) {
+                            if player != nil {
+                                HStack(spacing: 8) {
+                                    RoutePickerButton()
+                                        .frame(width: 44, height: 44)
+                                        .background(Circle().fill(.ultraThinMaterial).opacity(0.6))
+                                        .accessibilityLabel("Play on another device")
+                                    SleepTimerButton(trackEnd: videoTrackEnd)
+                                }
+                                .padding(.top, 16)
+                                .padding(.trailing, 12)
+                            }
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if player != nil {
+                                // Below the Dynamic Island row: the tracklist chip and Track ID.
+                                HStack(spacing: 8) {
+                                    Button { identifyVideoTrack() } label: {
+                                        Image(systemName: "shazam.logo")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                            .frame(width: 36, height: 36)
+                                            .background(Circle().fill(.ultraThinMaterial).opacity(0.8))
+                                    }
+                                    .accessibilityLabel("What's this track?")
+                                    videoTracklistMenu
+                                }
+                                .padding(.top, 72).padding(.leading, 16)
+                            }
+                        }
+                        .overlay(alignment: .top) {
+                            if let trackID {
+                                TrackIDBanner(state: trackID, onSave: saveIdentifiedVideoTrack) { dismissVideoTrackID() }
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 120)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+                        }
+                        .animation(.spring(duration: 0.3), value: trackID)
 
                         // Controls section at the bottom
                         VStack(spacing: 0) {
@@ -785,43 +1107,26 @@ struct VideoPlayerExpandedView: View {
                         .padding(.bottom, 12)
                         */
 
-                        // Bookmark controls - hide on auto-restore
-                        if !hideBookmarkControlsOnRestore {
-                            BookmarkControls(
-                                videoIdentifier: assetIdentifier,
-                                currentTime: currentTime,
-                                isBookmarked: isBookmarked,
-                                hasNextBookmark: bookmarkManager.nextBookmark(videoIdentifier: assetIdentifier, afterTimestamp: currentTime) != nil,
-                                hasPreviousBookmark: bookmarkManager.previousBookmark(videoIdentifier: assetIdentifier, beforeTimestamp: currentTime) != nil,
-                                onToggleBookmark: {
-                                    toggleBookmark()
+                        VStack(spacing: 12) {
+                            SynchronizedScrubbersView(
+                                imageSource: video.imageSource,
+                                duration: duration > 0 ? duration : video.duration,
+                                currentTime: $currentTime,
+                                bookmarks: bookmarkManager.bookmarks(for: assetIdentifier),
+                                expandedForLongMix: (duration > 0 ? duration : video.duration) >= 14_400,
+                                onThumbnailTap: { timestamp in
+                                    isSeeking = true
+                                    currentTime = timestamp
+                                    seekToTime(timestamp)
                                 },
-                                onPreviousBookmark: {
-                                    navigateToPreviousBookmark()
-                                },
-                                onNextBookmark: {
-                                    navigateToNextBookmark()
+                                onDeleteBookmark: { bookmark in
+                                    bookmarkManager.removeBookmark(bookmark)
+                                    updateBookmarkState()
                                 }
                             )
-                            .padding(.bottom, 12)
                         }
-
-                        // Synchronized scrubbers - bookmarks and intervals
-                        SynchronizedScrubbersView(
-                            assetIdentifier: assetIdentifier,
-                            duration: duration,
-                            currentTime: $currentTime,
-                            bookmarks: bookmarkManager.bookmarks(for: assetIdentifier),
-                            onThumbnailTap: { timestamp in
-                                isSeeking = true
-                                currentTime = timestamp
-                                seekToTime(timestamp)
-                            },
-                            onDeleteBookmark: { bookmark in
-                                bookmarkManager.removeBookmark(bookmark)
-                                updateBookmarkState()
-                            }
-                        )
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 12)
 
                         // Playback controls
                         AudioPlayerControls(
@@ -834,9 +1139,13 @@ struct VideoPlayerExpandedView: View {
                             },
                             onSkipForward: { minutes in
                                 skipForward(minutes: minutes)
+                            },
+                            isBookmarked: hideBookmarkControlsOnRestore ? nil : isBookmarked,
+                            onToggleBookmark: hideBookmarkControlsOnRestore ? nil : {
+                                toggleBookmark()
                             }
                         )
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 8)
                         .padding(.top, 20)
                         .padding(.bottom, screenGeometry.size.height * 0.10)
                     }
@@ -850,6 +1159,8 @@ struct VideoPlayerExpandedView: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
+                    // Keep the full video visible for the cover's downward slide.
+                    guard !usesSystemDismissal, !dismissalRequested else { return }
                     // Only respond to primarily vertical drags (more vertical than horizontal)
                     let isVerticalDrag = abs(value.translation.height) > abs(value.translation.width)
 
@@ -864,8 +1175,16 @@ struct VideoPlayerExpandedView: View {
                     }
                 }
                 .onEnded { value in
+                    guard !dismissalRequested else { return }
                     // Only dismiss on primarily vertical drags
                     let isVerticalDrag = abs(value.translation.height) > abs(value.translation.width)
+
+                    if usesSystemDismissal {
+                        if value.translation.height > 100 && isVerticalDrag {
+                            dismissUsingSystemTransition()
+                        }
+                        return
+                    }
 
                     if value.translation.height > 100 && isVerticalDrag {
                         // Dismiss - pause player and fade out everything
@@ -887,8 +1206,18 @@ struct VideoPlayerExpandedView: View {
                 }
         )
         .toolbar(.hidden, for: .tabBar)
+            }
+        }
+        .onReceive(CatalogMediaTransfer.shared.$states) { states in
+            guard !dismissalRequested else { return }
+            if let item = video.catalogItem, states[item.id]?.phase == .saving,
+               player?.currentItem?.status == .failed {
+                retryCatalogPlayback()
+            }
+        }
         .onAppear {
             // Start playing immediately
+            isVisible = true
             setupPlayer()
 
             // Initialize bookmark state
@@ -901,34 +1230,88 @@ struct VideoPlayerExpandedView: View {
             }
 
             // Add interruption notification observers
-            NotificationCenter.default.addObserver(
+            sessionObservers.removeAll()
+            sessionObservers.add(NotificationCenter.default.addObserver(
                 forName: AVAudioSession.interruptionNotification,
                 object: nil,
                 queue: .main
             ) { [self] notification in
                 handleAudioSessionInterruption(notification: notification)
-            }
+            })
 
             // Add route change notification observer for Bluetooth connection changes
-            NotificationCenter.default.addObserver(
+            sessionObservers.add(NotificationCenter.default.addObserver(
                 forName: AVAudioSession.routeChangeNotification,
                 object: nil,
                 queue: .main
             ) { [self] notification in
                 handleAudioSessionRouteChange(notification: notification)
-            }
+            })
         }
         .onChange(of: currentTime) { _, _ in
             // Update bookmark state when time changes
             updateBookmarkState()
         }
+        .overlay(alignment: .top) {
+            if let seekError, loadingError == nil {
+                HStack(spacing: 12) {
+                    Text(seekError).font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 4)
+                    Button("Retry") { retryCatalogPlayback() }
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal, 12)
+                .foregroundColor(.white)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 16)
+                .padding(.top, 64)
+            }
+        }
+        .onChange(of: isPlaying) { _, _ in saveVideoPlaybackState() }
         .onDisappear {
+            if isExperiment, canSaveVideoPosition {
+                saveVideoPlaybackState()
+                PlaybackStateManager.shared.saveImmediately()
+            }
+            isVisible = false
             // Remove notification observers
-            NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
-            NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
+            sessionObservers.removeAll()
             
             stopPlayerImmediately()
             print("VideoPlayerExpandedView disappeared - stopped playback")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cueSleepTimerFired)) { _ in
+            guard let player, isPlaying else { return }
+            SleepTimer.fadeOutAndPause(player) {
+                player.volume = soundCheckVolume
+                isPlaying = false
+                userIntentionallyPaused = true
+                updateNowPlayingInfo()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cueHandoffSeek)) { note in
+            // Handoff for this mix while it's open here: jump to where the other device was.
+            guard let item = video.catalogItem, let id = note.userInfo?["libraryID"] as? String,
+                  let time = note.userInfo?["time"] as? TimeInterval, id == item.libraryID else { return }
+            seekToTime(time)
+        }
+        .task { if let item = video.catalogItem { CueHandoff.shared.playerOpened(item.libraryID) } }
+        // On the player itself (not the menu), so rotating or a playback retry can't close it mid-paste.
+        .sheet(isPresented: $showTracklistImport) {
+            TracklistImportSheet(identifier: video.catalogItem?.libraryID ?? assetIdentifier,
+                                 title: video.catalogItem?.title ?? video.name, duration: duration)
+        }
+        .onDisappear {
+            if let item = video.catalogItem { CueHandoff.shared.playerClosed(item.libraryID) }
+            trackIDTask?.cancel()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cueSoundCheckChanged)) { _ in
+            // Switched on: measures this video now if it never was.
+            guard let player else { return }
+            let localURL = video.catalogItem.map { CatalogMediaTransfer.shared.localURL(for: $0) }
+                ?? (player.currentItem?.asset as? AVURLAsset)?.url
+            SoundCheck.apply(to: player, identifier: video.catalogItem?.libraryID ?? assetIdentifier, localURL: localURL)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             if player != nil {
@@ -966,16 +1349,188 @@ struct VideoPlayerExpandedView: View {
             // Resume playback if we were playing before
             if wasPlayingBeforeBackground && !userPausedFromLockScreen && !isInterrupted {
                 if let player = self.player, player.rate == 0 {
-                    player.play()
+                    if self.retrySeekPosition == nil { player.play() }
                     self.isPlaying = true
                 }
             }
         }
     }
     
+    private func dismissUsingSystemTransition() {
+        guard !dismissalRequested else { return }
+        cancelVideoPreparation()
+        dismissalRequested = true
+        isVisible = false
+        // Cancel late preparation/retry callbacks, but retain the player and its
+        // last frame until the native cover finishes and onDisappear tears down.
+        catalogPreparationTask?.cancel()
+        catalogPreparationTask = nil
+        setupGeneration = UUID()
+        setupTask?.cancel()
+        setupTask = nil
+        seekGeneration = UUID()
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        player?.currentItem?.cancelPendingSeeks()
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        retrySeekPosition = nil
+        wasPlayingBeforeBackground = false
+        userIntentionallyPaused = true
+        isPlaying = false
+        player?.pause()
+        onDismiss()
+    }
+
     // Include all the same helper methods from VideoPlayerDetailView
+    private func retryCatalogPlayback() {
+        let position = retrySeekPosition ?? currentTime
+        let target = position.isFinite ? max(0, position) : 0
+        let shouldPlay = isPlaying || (wasPlayingBeforeBackground && !userIntentionallyPaused
+            && !userPausedFromLockScreen && !isInterrupted)
+        stopPlayerImmediately()
+        retrySeekPosition = target
+        isPlaying = shouldPlay
+        wasPlayingBeforeBackground = shouldPlay
+        userIntentionallyPaused = !shouldPlay
+        setupPlayer()
+        observeCatalogRetryReadiness()
+    }
+
+    private func observeCatalogRetryReadiness() {
+        updateNowPlayingInfo()
+        guard seekError == nil, retrySeekPosition != nil, let replacement = player, let item = replacement.currentItem else { return }
+        retryGeneration = UUID()
+        let generation = retryGeneration
+        seekWatchdog?.cancel()
+        retryStatusObserver?.invalidate()
+        seekWatchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            failVideoSeek(replacement, generation: generation, message: "Couldn’t prepare this mix. Try again.")
+        }
+        retryStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak replacement] item, _ in
+            DispatchQueue.main.async {
+                guard let replacement, self.player === replacement, replacement.currentItem === item,
+                      self.retryGeneration == generation else { return }
+                if item.status == .readyToPlay {
+                    self.seekAfterCatalogRetry(replacement)
+                } else if item.status == .failed {
+                    self.failVideoSeek(replacement, generation: generation, message: "Couldn’t read this mix. Try again.")
+                }
+            }
+        }
+    }
+
+    private func failVideoSeek(_ replacement: AVPlayer, generation: UUID, message: String) {
+        guard player === replacement, retryGeneration == generation, retrySeekPosition != nil else { return }
+        preparationWatchdog?.cancel()
+        preparationWatchdog = nil
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        replacement.currentItem?.cancelPendingSeeks()
+        replacement.pause()
+        wasPlayingBeforeBackground = isPlaying
+        isPlaying = false
+        isSeeking = false
+        isDragging = false
+        seekError = message
+        updateNowPlayingInfo()
+    }
+
+    private var canSaveVideoPosition: Bool {
+        retrySeekPosition == nil && seekError == nil && !isSeeking && !isDragging &&
+        player?.currentItem?.status == .readyToPlay && currentTime.isFinite && currentTime >= 0
+    }
+
+    private func saveVideoPlaybackState() {
+        guard canSaveVideoPosition else { return }
+        PlaybackStateManager.shared.saveVideoPlayback(assetIdentifier: assetIdentifier, position: currentTime, isPlaying: isPlaying)
+    }
+
+
+    private func seekAfterCatalogRetry(_ replacement: AVPlayer) {
+        guard player === replacement, let requested = retrySeekPosition,
+              let item = replacement.currentItem, item.status == .readyToPlay else { return }
+        let length = item.duration.seconds
+        if length.isFinite && length > 0 { duration = length }
+        let target = length.isFinite && length > 0 ? min(requested, length) : requested
+        retrySeekPosition = target
+        retryGeneration = UUID()
+        let generation = retryGeneration
+        seekWatchdog?.cancel()
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        item.cancelPendingSeeks()
+        replacement.pause()
+        seekWatchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            failVideoSeek(replacement, generation: generation, message: "Couldn’t seek in this mix. Try again.")
+        }
+        item.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            DispatchQueue.main.async {
+                guard self.player === replacement, replacement.currentItem === item,
+                      self.retryGeneration == generation else { return }
+                let actual = item.currentTime().seconds
+                guard finished, item.status == .readyToPlay, actual.isFinite, actual >= 0 else {
+                    self.failVideoSeek(replacement, generation: generation, message: "Couldn’t seek in this mix. Try again.")
+                    return
+                }
+                self.preparationWatchdog?.cancel()
+                self.preparationWatchdog = nil
+                self.seekWatchdog?.cancel()
+                self.seekWatchdog = nil
+                self.seekError = nil
+                self.retrySeekPosition = nil
+                self.currentTime = actual
+                self.isSeeking = false
+                self.isDragging = false
+                if self.isPlaying && !self.isInterrupted && !self.userPausedFromLockScreen { replacement.play() }
+                self.saveVideoPlaybackState()
+                self.bookmarkManager.savePlaybackProgress(videoIdentifier: self.assetIdentifier, timestamp: actual)
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+
     private func stopPlayerImmediately() {
+        cancelVideoPreparation()
+        if let item = video.catalogItem { CueHandoff.shared.stop(identifier: item.libraryID) }
+        // Catalog videos may carry on as audio (the Library decides); other videos end here.
+        if video.catalogItem == nil { HighlightsMode.shared.stop(identifier: assetIdentifier) }
+        itemObservers.removeAll()
+        catalogPreparationTask?.cancel()
+        catalogPreparationTask = nil
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        player?.currentItem?.cancelPendingSeeks()
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        retrySeekPosition = nil
+        seekError = nil
         print("Stopping player IMMEDIATELY - no delay")
+
+        setupGeneration = UUID()
+        setupTask?.cancel()
+        setupTask = nil
+        seekGeneration = UUID()
+        isSeeking = false
+        isDragging = false
+        wasPlayingBeforeBackground = false
+        userIntentionallyPaused = true
+
+        // A disappearing tab must not release a player already owned by another tab.
+        let ownedPlayer = self.player
+        let ownedCurrentPlayer = ownedPlayer.map {
+            VideoPlayerManager.shared.isCurrentPlayer($0)
+        } ?? false
+
+        self.rateObserver?.invalidate()
+        self.rateObserver = nil
         
         if self.observerAdded, let observer = self.observer, let playerItem = self.playerItem {
             playerItem.removeObserver(observer, forKeyPath: "status")
@@ -983,21 +1538,21 @@ struct VideoPlayerExpandedView: View {
             self.observerAdded = false
         }
         
-        if let player = self.player {
+        if let timeObserver = self.timeObserver {
+            ownedPlayer?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+
+        if let player = ownedPlayer {
             player.pause()
             player.rate = 0.0
             player.replaceCurrentItem(with: nil)
+            VideoPlayerManager.shared.stopCurrentPlayer(ifMatching: player)
         }
-        
-        VideoPlayerManager.shared.stopCurrentPlayer()
-        
-        if let timeObserver = self.timeObserver {
-            self.player?.removeTimeObserver(timeObserver)
-            self.timeObserver = nil
-        }
-        
-        self.rateObserver?.invalidate()
-        self.rateObserver = nil
+
+        self.player = nil
+        self.playerItem = nil
+        self.isPlaying = false
         
         self.keepAliveTimer?.invalidate()
         self.keepAliveTimer = nil
@@ -1006,21 +1561,25 @@ struct VideoPlayerExpandedView: View {
         
         // No background tasks to end - we don't use them anymore
         
-        let commandCenter = MPRemoteCommandCenter.shared()
-        commandCenter.playCommand.removeTarget(nil)
-        commandCenter.pauseCommand.removeTarget(nil)
-        commandCenter.togglePlayPauseCommand.removeTarget(nil)
-        commandCenter.stopCommand.removeTarget(nil)
-        commandCenter.skipForwardCommand.removeTarget(nil)
-        commandCenter.skipBackwardCommand.removeTarget(nil)
-        commandCenter.nextTrackCommand.removeTarget(nil)
-        commandCenter.previousTrackCommand.removeTarget(nil)
+        // A video closed while playing continues as audio in NowPlayingSession, which has
+        // already installed its own lock-screen controls; don't wipe them.
+        if ownedCurrentPlayer && NowPlayingSession.shared.file == nil {
+            let commandCenter = MPRemoteCommandCenter.shared()
+            commandCenter.playCommand.removeTarget(nil)
+            commandCenter.pauseCommand.removeTarget(nil)
+            commandCenter.togglePlayPauseCommand.removeTarget(nil)
+            commandCenter.stopCommand.removeTarget(nil)
+            commandCenter.skipForwardCommand.removeTarget(nil)
+            commandCenter.skipBackwardCommand.removeTarget(nil)
+            commandCenter.nextTrackCommand.removeTarget(nil)
+            commandCenter.previousTrackCommand.removeTarget(nil)
 
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
 
         self.wasPlayingBeforeBackground = false
         self.userPausedFromLockScreen = false
-        self.userIntentionallyPaused = false
+        self.userIntentionallyPaused = true
         self.isInterrupted = false
     }
     
@@ -1056,7 +1615,7 @@ struct VideoPlayerExpandedView: View {
                     // Reactivate audio session before resuming
                     do {
                         try AVAudioSession.sharedInstance().setActive(true)
-                        player?.play()
+                        if self.retrySeekPosition == nil { player?.play() }
                         isPlaying = true
                         updateNowPlayingInfo()
                     } catch {
@@ -1108,6 +1667,8 @@ struct VideoPlayerExpandedView: View {
         rateObserver = player.observe(\.rate, options: [.new]) { player, _ in
 
             DispatchQueue.main.async {
+                guard self.isVisible, self.player === player,
+                      VideoPlayerManager.shared.isCurrentPlayer(player), self.retrySeekPosition == nil, self.seekError == nil, player.currentItem?.status == .readyToPlay else { return }
                 let isCurrentlyPlaying = player.rate > 0
 
                 // Update playing state
@@ -1134,12 +1695,14 @@ struct VideoPlayerExpandedView: View {
 
                     // Brief delay to avoid fighting with system
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        guard self.isVisible, self.player === player,
+                              VideoPlayerManager.shared.isCurrentPlayer(player), self.retrySeekPosition == nil, self.seekError == nil, player.currentItem?.status == .readyToPlay else { return }
                         // Double check conditions haven't changed
                         if player.rate == 0 &&
                            !self.userPausedFromLockScreen &&
                            !self.userIntentionallyPaused {
                             print("▶️ Executing auto-resume")
-                            player.play()
+                            if self.retrySeekPosition == nil { player.play() }
                         }
                     }
                 }
@@ -1196,8 +1759,9 @@ struct VideoPlayerExpandedView: View {
                     print("Failed to activate audio session for play: \(error)")
                 }
 
-                self.player?.play()
+                if self.retrySeekPosition == nil { self.player?.play() }
                 self.isPlaying = true
+                if self.seekError != nil { self.retryCatalogPlayback() }
                 self.updateNowPlayingInfo()
             }
             return .success
@@ -1237,8 +1801,9 @@ struct VideoPlayerExpandedView: View {
                     } catch {
                         print("Failed to activate audio session: \(error)")
                     }
-                    self.player?.play()
+                    if self.retrySeekPosition == nil { self.player?.play() }
                     self.isPlaying = true
+                    if self.seekError != nil { self.retryCatalogPlayback() }
                 }
                 self.updateNowPlayingInfo()
             }
@@ -1282,8 +1847,12 @@ struct VideoPlayerExpandedView: View {
         commandCenter.nextTrackCommand.addTarget { _ in
             guard self.player != nil else { return .commandFailed }
             DispatchQueue.main.async {
-                print("⏭️ AirPods double-tap: Skip forward 5 minutes")
-                self.skipForward(minutes: 5)
+                // Moment to moment (the mix's tracks), else 5 minutes.
+                if let target = BookmarkManager.shared.trackTarget(videoIdentifier: self.assetIdentifier, from: self.currentTime, forward: true) {
+                    self.seekToTime(target)
+                } else {
+                    self.skipForward(minutes: 5)
+                }
                 self.updateNowPlayingInfo()
             }
             return .success
@@ -1292,8 +1861,11 @@ struct VideoPlayerExpandedView: View {
         commandCenter.previousTrackCommand.addTarget { _ in
             guard self.player != nil else { return .commandFailed }
             DispatchQueue.main.async {
-                print("⏮️ AirPods triple-tap: Skip backward 5 minutes")
-                self.skipBackward(minutes: 5)
+                if let target = BookmarkManager.shared.trackTarget(videoIdentifier: self.assetIdentifier, from: self.currentTime, forward: false) {
+                    self.seekToTime(target)
+                } else {
+                    self.skipBackward(minutes: 5)
+                }
                 self.updateNowPlayingInfo()
             }
             return .success
@@ -1302,10 +1874,10 @@ struct VideoPlayerExpandedView: View {
     
     private func updateNowPlayingInfo() {
         guard let player = player, let playerItem = playerItem else { return }
+        guard isVisible, VideoPlayerManager.shared.isCurrentPlayer(player) else { return }
         guard playerItem.status == .readyToPlay else { return }
 
-        var nowPlayingInfo = [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue - \(video.name)"
+        var nowPlayingInfo = NowPlayingMetadata.info(title: video.catalogItem?.title ?? video.name, artist: video.catalogItem?.artist)
 
         let duration = playerItem.duration
         if duration.isValid && !duration.isIndefinite {
@@ -1313,7 +1885,9 @@ struct VideoPlayerExpandedView: View {
         }
 
         let currentTime = player.currentTime()
-        if currentTime.isValid {
+        if let retrySeekPosition {
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = retrySeekPosition
+        } else if currentTime.isValid {
             nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime.seconds
         }
 
@@ -1346,8 +1920,11 @@ struct VideoPlayerExpandedView: View {
         
         let imageGenerator = AVAssetImageGenerator(asset: asset)
         imageGenerator.appliesPreferredTrackTransform = true
-        imageGenerator.requestedTimeToleranceAfter = .zero
-        imageGenerator.requestedTimeToleranceBefore = .zero
+        // Lock-screen art needn't be frame-exact; a tolerance avoids decoding from the previous
+        // keyframe of long-GOP 4K files.
+        let tolerance = CMTime(seconds: 2, preferredTimescale: 600)
+        imageGenerator.requestedTimeToleranceAfter = tolerance
+        imageGenerator.requestedTimeToleranceBefore = tolerance
         imageGenerator.maximumSize = CGSize(width: 1000, height: 1000)
         
         Task {
@@ -1371,6 +1948,8 @@ struct VideoPlayerExpandedView: View {
 
         // Update artwork every 30 seconds for lock screen display
         thumbnailUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
+            // Paused, the frame hasn't changed.
+            guard (self.player?.rate ?? 0) > 0 else { return }
             self.generateThumbnailFromCurrentTime()
         }
         
@@ -1384,17 +1963,156 @@ struct VideoPlayerExpandedView: View {
         thumbnailUpdateTimer = nil
     }
     
+    private func cancelVideoPreparation() {
+        preparationGeneration = UUID()
+        setupGeneration = UUID()
+        catalogPreparationTask?.cancel()
+        catalogPreparationTask = nil
+        setupTask?.cancel()
+        setupTask = nil
+        preparationWatchdog?.cancel()
+        preparationWatchdog = nil
+    }
+
+    private func canCompleteVideoPreparation(_ generation: UUID, setup: UUID? = nil) -> Bool {
+        isVisible && preparationGeneration == generation &&
+        (setup == nil || setupGeneration == setup) && !Task.isCancelled
+    }
+
+    private func beginVideoPreparation() {
+        cancelVideoPreparation()
+        seekError = nil
+        isLoadingVideo = true
+        loadingError = nil
+        if retrySeekPosition == nil {
+            isPlaying = !userIntentionallyPaused && !userPausedFromLockScreen && !isInterrupted
+            wasPlayingBeforeBackground = isPlaying
+        }
+        let generation = preparationGeneration
+        preparationWatchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(45)) } catch { return }
+            failVideoPreparation(generation, message: "Couldn’t prepare this mix. Try again.")
+        }
+    }
+
+    private func failVideoPreparation(_ generation: UUID, message: String) {
+        guard canCompleteVideoPreparation(generation) else { return }
+        let position = retrySeekPosition ?? currentTime
+        retrySeekPosition = position.isFinite && position >= 0 ? position : 0
+        let shouldPlay = isPlaying || (wasPlayingBeforeBackground && !userIntentionallyPaused
+            && !userPausedFromLockScreen && !isInterrupted)
+        cancelVideoPreparation()
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        player?.currentItem?.cancelPendingSeeks()
+        player?.pause()
+        wasPlayingBeforeBackground = shouldPlay
+        isPlaying = false
+        isSeeking = false
+        isDragging = false
+        seekError = message
+        isLoadingVideo = false
+        loadingError = message
+        updateNowPlayingInfo()
+    }
+
+    private func finishVideoPreparation(_ generation: UUID) {
+        guard canCompleteVideoPreparation(generation) else { return }
+        guard player?.currentItem != nil else {
+            failVideoPreparation(generation, message: "Couldn’t load this mix. Try again.")
+            return
+        }
+        if let seekError {
+            cancelVideoPreparation()
+            isLoadingVideo = false
+            loadingError = seekError
+            return
+        }
+        if retrySeekPosition == nil {
+            let position = currentTime
+            retrySeekPosition = position.isFinite && position >= 0 ? position : 0
+        }
+        if seekWatchdog == nil { observeCatalogRetryReadiness() }
+        VideoPlayerExpandedView.shouldAutoPlayNextVideo = false
+    }
+
+    private func restoreBackgroundVideoRequest() {
+        guard retrySeekPosition == nil, let item = video.catalogItem,
+              let request = NowPlayingSession.shared.consumeVideoReopen(item) else { return }
+        retrySeekPosition = request.position
+        currentTime = request.position
+        wasPlayingBeforeBackground = request.playing
+        userIntentionallyPaused = !request.playing
+        isPlaying = request.error == nil && request.playing
+        seekError = request.error
+    }
+
     private func setupPlayer() {
+        guard isVisible else { return }
+        beginVideoPreparation()
+        restoreBackgroundVideoRequest()
+        let generation = preparationGeneration
+        guard let item = video.catalogItem,
+              CatalogMediaTransfer.shared.localURL(for: item) == nil else {
+            setupPreparedPlayer()
+            return
+        }
+        catalogPreparationTask = Task {
+            _ = await CatalogLocalVideos.shared.check(item)
+            guard canCompleteVideoPreparation(generation) else { return }
+            catalogPreparationTask = nil
+            setupPreparedPlayer()
+            if retrySeekPosition != nil { observeCatalogRetryReadiness() }
+        }
+    }
+
+    private func handlePlayerStatusChange(_ item: AVPlayerItem) {
+        guard isVisible, playerItem === item, seekError == nil else { return }
+        switch item.status {
+        case .readyToPlay:
+            isLoadingVideo = false
+            loadingError = nil
+            updateNowPlayingInfo()
+        case .failed:
+            isLoadingVideo = false
+            loadingError = item.error?.localizedDescription ?? "This video could not load. Try again."
+        case .unknown:
+            isLoadingVideo = true
+        @unknown default:
+            isLoadingVideo = true
+        }
+    }
+
+    private func setupPreparedPlayer() {
+        guard isVisible else { return }
+        let preparation = preparationGeneration
+        isLoadingVideo = true
+        loadingError = nil
+        setupTask?.cancel()
+        let generation = UUID()
+        setupGeneration = generation
+        if video.duration.isFinite && video.duration > 0 {
+            duration = video.duration
+        }
+
         if video.url.scheme == "placeholder", let assetIdentifier = video.assetIdentifier {
             isLoadingVideo = true
             loadingError = nil
 
-            Task {
+            setupTask = Task {
                 if let actualURL = await loadVideoURL(for: assetIdentifier) {
                     await MainActor.run {
+                        guard self.canCompleteVideoPreparation(preparation, setup: generation) else { return }
+                        self.setupTask = nil
                         let playerItem = AVPlayerItem(url: actualURL)
                         self.playerItem = playerItem
-                        self.player = AVPlayer(playerItem: playerItem)
+                        self.player = CuePlaybackPlayer(playerItem: playerItem)
+                        if let player = self.player {
+                            SoundCheck.apply(to: player, identifier: assetIdentifier, localURL: actualURL)
+                        }
 
                         VideoPlayerManager.shared.setCurrentPlayer(self.player)
 
@@ -1403,7 +2121,7 @@ struct VideoPlayerExpandedView: View {
 
                         // CRITICAL: Ensure audio is NOT muted
                         self.player?.isMuted = false
-                        self.player?.volume = 1.0
+                        self.player?.volume = soundCheckVolume
                         print("🔊 Player audio configured: isMuted=\(self.player?.isMuted ?? true), volume=\(self.player?.volume ?? 0)")
 
                         self.player?.preventsDisplaySleepDuringVideoPlayback = true
@@ -1427,28 +2145,36 @@ struct VideoPlayerExpandedView: View {
                         self.setupRemoteCommandCenter()
 
                         // Preload thumbnails for timeline if video is 15 minutes or longer
-                        if self.duration >= 900 {
+                        if !isExperiment && self.duration >= 900 {
                             Task {
                                 await VideoThumbnailCache.shared.preloadThumbnails(
-                                    for: assetIdentifier,
+                                    for: video.imageSource,
                                     duration: self.duration
                                 )
                             }
                         }
 
-                        NotificationCenter.default.addObserver(
+                        itemObservers.removeAll()
+                        itemObservers.add(NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemNewErrorLogEntry,
                             object: playerItem,
                             queue: .main
                         ) { _ in
+                            guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
                             self.updateNowPlayingInfo()
-                        }
+                        })
 
-                        NotificationCenter.default.addObserver(
+                        itemObservers.add(NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemDidPlayToEndTime,
                             object: playerItem,
                             queue: .main
                         ) { _ in
+                            guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
+                            if SleepTimer.shared.consumeEndOfMix() {
+                                self.player?.pause()
+                                self.isPlaying = false
+                                return
+                            }
                             print("Video ended, dismissing and selecting next video")
                             // Get current video before dismissing
                             let currentVideo = self.video
@@ -1466,11 +2192,11 @@ struct VideoPlayerExpandedView: View {
                                     self.onVideoEnd(currentVideo)
                                 }
                             }
-                        }
+                        })
 
                         let playerObserver = PlayerObserver()
                         playerObserver.onStatusChange = {
-                            self.updateNowPlayingInfo()
+                            Task { @MainActor in self.handlePlayerStatusChange(playerItem) }
                         }
                         self.observer = playerObserver
                         playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
@@ -1482,21 +2208,26 @@ struct VideoPlayerExpandedView: View {
                         self.startThumbnailUpdateTimer()
 
                         let durationSeconds = playerItem.duration.seconds
-                        if durationSeconds.isFinite {
+                        if durationSeconds.isFinite && durationSeconds > 0 {
                             self.duration = durationSeconds
                         }
 
-                        // Mark loading complete
-                        self.isLoadingVideo = false
+                        self.handlePlayerStatusChange(playerItem)
 
                         // Check if we should restore to a specific position
-                        if let state = PlaybackStateManager.shared.getLastPlaybackState(),
+                        // A Photos copy of a catalog mix (aliased by CatalogLocalVideos) also has a
+                        // per-mix position that may have come from the Mac; the newer one wins.
+                        let isCatalogCopy = MomentsMediaIdentity.canonicalIdentifier(assetIdentifier).hasPrefix("catalog:")
+                        let syncedDate = isCatalogCopy ? BookmarkManager.shared.playbackProgressDate(videoIdentifier: assetIdentifier) : nil
+                        if self.retrySeekPosition == nil, let state = PlaybackStateManager.shared.getLastPlaybackState(includingPaused: isExperiment),
                            state.source == .video,
-                           state.identifier == assetIdentifier {
+                           state.identifier == assetIdentifier,
+                           (syncedDate ?? .distantPast) <= state.timestamp {
                             print("🎯 Seeking to restored position: \(state.position)s")
-                            let seekTime = CMTime(seconds: state.position, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                            self.player?.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)
-                            self.currentTime = state.position
+                            self.isPlaying = state.wasPlaying && !self.userIntentionallyPaused && !self.userPausedFromLockScreen && !self.isInterrupted
+                            self.wasPlayingBeforeBackground = self.isPlaying
+                            self.userIntentionallyPaused = !self.isPlaying
+                            self.seekToTime(state.position)
 
                             // Hide bookmark controls on auto-restore
                             self.hideBookmarkControlsOnRestore = true
@@ -1514,53 +2245,73 @@ struct VideoPlayerExpandedView: View {
                             }
                             // Ensure audio is unmuted before playing
                             self.player?.isMuted = false
-                            self.player?.volume = 1.0
+                            self.player?.volume = soundCheckVolume
                             print("🔊 Starting playback - isMuted=\(self.player?.isMuted ?? true), volume=\(self.player?.volume ?? 0)")
-
-                            self.player?.play()
-                            self.isPlaying = true
-                            self.wasPlayingBeforeBackground = true
                         } else {
+                            let synced = BookmarkManager.shared.getPlaybackProgress(videoIdentifier: assetIdentifier)
+                            if isCatalogCopy, self.retrySeekPosition == nil, synced > 5,
+                               !(durationSeconds.isFinite && durationSeconds > 0 && synced > durationSeconds - 10) {
+                                self.isPlaying = !self.userIntentionallyPaused && !self.userPausedFromLockScreen && !self.isInterrupted
+                                self.wasPlayingBeforeBackground = self.isPlaying
+                                self.seekToTime(synced)
+                            }
                             // Auto-play if we should (either first video or next video after previous ended)
                             // Always play on first load, or if shouldAutoPlayNextVideo is set (from previous video ending)
                             let shouldAutoPlay = VideoPlayerExpandedView.shouldAutoPlayNextVideo || !self.wasPlayingBeforeBackground
-                            if shouldAutoPlay {
+                            if shouldAutoPlay && self.retrySeekPosition == nil && !self.userIntentionallyPaused && !self.userPausedFromLockScreen && !self.isInterrupted {
                                 // Ensure audio session is active before starting playback
                                 do {
                                     try AVAudioSession.sharedInstance().setActive(true)
                                 } catch {
                                     print("Failed to activate audio session before auto-play: \(error)")
                                 }
-                                self.player?.play()
                                 self.isPlaying = true
                                 self.wasPlayingBeforeBackground = true
                                 // Reset static flag after using it
                                 VideoPlayerExpandedView.shouldAutoPlayNextVideo = false
                             }
                         }
+                        self.finishVideoPreparation(preparation)
                     }
                 } else {
                     await MainActor.run {
-                        print("Failed to load video URL for: \(assetIdentifier)")
-                        self.isLoadingVideo = false
-                        self.loadingError = "Failed to load video. The video may be in iCloud or unavailable."
+                        guard self.canCompleteVideoPreparation(preparation, setup: generation) else { return }
+                        self.failVideoPreparation(preparation, message: "This video may be in iCloud or unavailable. Try again.")
                     }
                 }
             }
         } else {
             let url = video.url
-            let playerItem = AVPlayerItem(url: url)
+            let playerItem = video.catalogItem.map { CatalogMediaTransfer.shared.playerItem(for: $0) } ?? AVPlayerItem(url: url)
             self.playerItem = playerItem
-            player = AVPlayer(playerItem: playerItem)
+            player = CuePlaybackPlayer(playerItem: playerItem)
+            if let player, let item = video.catalogItem {
+                SoundCheck.apply(to: player, identifier: item.libraryID, localURL: CatalogMediaTransfer.shared.localURL(for: item))
+            }
             
             VideoPlayerManager.shared.setCurrentPlayer(player)
+            if retrySeekPosition == nil, video.catalogItem != nil {
+                // Resume from whichever is newer: this device's last-playback slot, or the per-mix
+                // position (which moments sync may have brought over from the Mac).
+                let slot = PlaybackStateManager.shared.getLastPlaybackState(includingPaused: isExperiment)
+                    .flatMap { $0.source == .video && $0.identifier == video.id ? $0 : nil }
+                let synced = BookmarkManager.shared.getPlaybackProgress(videoIdentifier: video.id)
+                let syncedDate = BookmarkManager.shared.playbackProgressDate(videoIdentifier: video.id)
+                if let restore = VideoPlaybackRestoration.target(slot: slot, synced: synced,
+                                                                  syncedDate: syncedDate, duration: video.duration) {
+                    isPlaying = restore.playing && !userIntentionallyPaused && !userPausedFromLockScreen && !isInterrupted
+                    wasPlayingBeforeBackground = isPlaying
+                    userIntentionallyPaused = !isPlaying
+                    seekToTime(restore.position)
+                }
+            }
             
             player?.automaticallyWaitsToMinimizeStalling = false
             player?.allowsExternalPlayback = true
 
             // CRITICAL: Ensure audio is NOT muted
             player?.isMuted = false
-            player?.volume = 1.0
+            player?.volume = soundCheckVolume
             print("🔊 Player audio configured: isMuted=\(player?.isMuted ?? true), volume=\(player?.volume ?? 0)")
 
             player?.preventsDisplaySleepDuringVideoPlayback = true
@@ -1579,28 +2330,36 @@ struct VideoPlayerExpandedView: View {
             setupRemoteCommandCenter()
             
             // Preload thumbnails for timeline if video is 15 minutes or longer
-            if self.duration >= 900 {
+            if !isExperiment && self.duration >= 900 {
                 Task {
                     await VideoThumbnailCache.shared.preloadThumbnails(
-                        for: video.assetIdentifier ?? video.id,
+                        for: video.imageSource,
                         duration: self.duration
                     )
                 }
             }
             
-            NotificationCenter.default.addObserver(
+            itemObservers.removeAll()
+            itemObservers.add(NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemNewErrorLogEntry,
                 object: playerItem,
                 queue: .main
             ) { _ in
+                guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
                 self.updateNowPlayingInfo()
-            }
+            })
             
-            NotificationCenter.default.addObserver(
+            itemObservers.add(NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: playerItem,
                 queue: .main
             ) { _ in
+                guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
+                if SleepTimer.shared.consumeEndOfMix() {
+                    self.player?.pause()
+                    self.isPlaying = false
+                    return
+                }
                 print("Video ended, dismissing and selecting next video")
                 // Get current video before dismissing
                 let currentVideo = self.video
@@ -1618,11 +2377,11 @@ struct VideoPlayerExpandedView: View {
                         self.onVideoEnd(currentVideo)
                     }
                 }
-            }
+            })
             
             let playerObserver = PlayerObserver()
             playerObserver.onStatusChange = {
-                self.updateNowPlayingInfo()
+                Task { @MainActor in self.handlePlayerStatusChange(playerItem) }
             }
             self.observer = playerObserver
             playerItem.addObserver(playerObserver, forKeyPath: "status", options: [.new], context: nil)
@@ -1634,14 +2393,16 @@ struct VideoPlayerExpandedView: View {
             startThumbnailUpdateTimer()
             
             let durationSeconds = playerItem.duration.seconds
-            if durationSeconds.isFinite {
+            if durationSeconds.isFinite && durationSeconds > 0 {
                 self.duration = durationSeconds
             }
+
+            handlePlayerStatusChange(playerItem)
             
             // Auto-play if we should (either first video or next video after previous ended)
             // Always play on first load, or if shouldAutoPlayNextVideo is set (from previous video ending)
             let shouldAutoPlay = VideoPlayerExpandedView.shouldAutoPlayNextVideo || !wasPlayingBeforeBackground
-            if shouldAutoPlay {
+            if shouldAutoPlay && self.retrySeekPosition == nil && !self.userIntentionallyPaused && !self.userPausedFromLockScreen && !self.isInterrupted {
                 // Ensure audio session is active before starting playback
                 do {
                     try AVAudioSession.sharedInstance().setActive(true)
@@ -1650,46 +2411,74 @@ struct VideoPlayerExpandedView: View {
                 }
                 // Ensure audio is unmuted before playing
                 player?.isMuted = false
-                player?.volume = 1.0
+                player?.volume = soundCheckVolume
                 print("🔊 Starting playback - isMuted=\(player?.isMuted ?? true), volume=\(player?.volume ?? 0)")
-
-                player?.play()
                 isPlaying = true
                 wasPlayingBeforeBackground = true
                 // Reset static flag after using it
                 VideoPlayerExpandedView.shouldAutoPlayNextVideo = false
             }
+            finishVideoPreparation(preparation)
         }
     }
     
+    /// Lets NowPlayingSession continue a closed catalog video as audio from this second.
+    private func reportVideoPosition(_ position: Double) {
+        ListeningLog.shared.observe(mix: video.assetIdentifier ?? video.id, title: video.catalogItem?.title ?? video.name,
+                                    position: position, playing: isPlaying)
+        // Photos videos have moments too: highlights and the end-of-track timer work for every video.
+        let identifier = video.catalogItem?.libraryID ?? assetIdentifier
+        if !isSeeking, !dismissalRequested, let jump = HighlightsMode.shared.jumpTarget(identifier: identifier, time: position) {
+            SleepTimer.shared.noteJump(identifier: identifier, to: jump)
+            seekToTime(jump)
+        }
+        if isPlaying, !dismissalRequested { SleepTimer.shared.checkTrackEnd(identifier: identifier, time: position) }
+        guard let item = video.catalogItem, !dismissalRequested else { return }
+        NowPlayingSession.shared.noteVideo(item, time: position, playing: isPlaying)
+        CueHandoff.shared.update(identifier: item.libraryID, title: item.title, position: position)
+    }
+
     private func setupTimeObserver() {
         guard let player = player else { return }
+        if retrySeekPosition != nil { observeCatalogRetryReadiness() }
         
-        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        // Each tick re-renders the whole player; 4 Hz with the scrubber's 0.2 s easing looks the
+        // same as 10 Hz on long mixes (one point of scrubber ≈ tens of seconds).
+        let interval = CMTime(seconds: 0.25, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            guard self.isVisible, self.player === player,
+                  VideoPlayerManager.shared.isCurrentPlayer(player),
+                  self.retrySeekPosition == nil, self.seekError == nil, player.currentItem?.status == .readyToPlay else { return }
             guard !self.isDragging && !self.isSeeking else { return }
-            self.currentTime = time.seconds
+            let position = player.currentTime().seconds
+            guard position.isFinite, position >= 0 else { return }
+            self.currentTime = position
 
-            if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
+            if let playerItem = self.playerItem,
+               playerItem.duration.isValid && !playerItem.duration.isIndefinite,
+               playerItem.duration.seconds.isFinite && playerItem.duration.seconds > 0 {
                 self.duration = playerItem.duration.seconds
             }
 
             self.isPlaying = player.rate > 0
+            // Closing a playing catalog video continues its audio in the mini player; the
+            // dismissal's own pause must not read as the listener pausing.
+            self.reportVideoPosition(position)
 
-            // Save playback state for restoration after app termination
-            // Only save if actively playing - don't save paused state
-            if let assetIdentifier = self.video.assetIdentifier {
-                PlaybackStateManager.shared.saveVideoPlayback(
-                    assetIdentifier: assetIdentifier,
-                    position: time.seconds,
-                    isPlaying: self.isPlaying
-                )
-            }
+            // Only the settled item clock may replace the restoration slot.
+            self.saveVideoPlaybackState()
         }
     }
     
     private func togglePlayPause() {
-        guard let player = player else { return }
+        SleepTimer.shared.interruptFade()
+        guard let player = player else {
+            isPlaying.toggle()
+            wasPlayingBeforeBackground = isPlaying
+            userIntentionallyPaused = !isPlaying
+            if isPlaying, seekError != nil { retryCatalogPlayback() }
+            return
+        }
 
         print("🎮 Toggle play/pause: current state isPlaying=\(isPlaying)")
 
@@ -1703,343 +2492,113 @@ struct VideoPlayerExpandedView: View {
             print("▶️ User resuming playback")
             // Ensure audio is unmuted before playing
             player.isMuted = false
-            player.volume = 1.0
-            player.play()
+            player.volume = soundCheckVolume
+            if self.retrySeekPosition == nil { player.play() }
             isPlaying = true
             wasPlayingBeforeBackground = true
             userIntentionallyPaused = false // User explicitly played
         }
+        if isPlaying, seekError != nil { retryCatalogPlayback(); return }
+        saveVideoPlaybackState()
         updateNowPlayingInfo()
     }
     
     private func seekToTime(_ time: Double) {
-        guard let player = player else { return }
-
-        let seekTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-            if completed {
-                // Don't update currentTime here - it's already set optimistically
-                // Wait a moment for the player to fully update before allowing time observer to resume
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    self.isDragging = false
-                    self.isSeeking = false
-                }
-                self.updateNowPlayingInfo()
-            }
+        guard time.isFinite, abs(time) < Double(Int64.max) / 600,
+              let player, let item = player.currentItem else { return }
+        if seekError != nil {
+            isPlaying = wasPlayingBeforeBackground && !userIntentionallyPaused && !userPausedFromLockScreen && !isInterrupted
         }
+        let target = max(0, time)
+        retrySeekPosition = target
+        seekError = nil
+        isSeeking = true
+        currentTime = target
+        player.pause()
+        if item.status == .readyToPlay { seekAfterCatalogRetry(player) }
+        else { observeCatalogRetryReadiness() }
+        updateNowPlayingInfo()
     }
-    
+
     private func skipBackward(minutes: Int) {
-        guard let player = player else { return }
-        
-        let currentTime = player.currentTime()
-        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
-        var newTime = CMTimeSubtract(currentTime, skipInterval)
-        
-        if CMTimeCompare(newTime, CMTime.zero) < 0 {
-            newTime = CMTime.zero
+        if let target = retrySeekPosition {
+            seekToTime(target - Double(minutes * 60))
+            return
         }
-        
-        if let playerItem = playerItem {
-            let duration = playerItem.duration
-            if duration.isValid && !duration.isIndefinite {
-                let newTimeSeconds = max(newTime.seconds, 0)
-                let snappedSeconds = round(newTimeSeconds / 900) * 900
-                let finalTime = max(snappedSeconds, 0)
-                
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            } else {
-                let newTimeSeconds = max(newTime.seconds, 0)
-                let snappedSeconds = round(newTimeSeconds / 900) * 900
-                let finalTime = max(snappedSeconds, 0)
-
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            }
-        } else {
-            let newTimeSeconds = max(newTime.seconds, 0)
-            let snappedSeconds = round(newTimeSeconds / 900) * 900
-            let finalTime = max(snappedSeconds, 0)
-            
-            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-            let seekTimeSeconds = seekTime.seconds
-            
-            isSeeking = true
-            withAnimation(.easeOut(duration: 0.3)) {
-                self.currentTime = seekTimeSeconds
-            }
-
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                if completed {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        self.isSeeking = false
-                    }
-                    self.updateNowPlayingInfo()
-                }
-            }
-        }
+        guard let player else { return }
+        let position = player.currentTime().seconds
+        guard position.isFinite else { return }
+        let target = max(0, position - Double(minutes * 60))
+        seekToTime(round(target / 900) * 900)
     }
 
     private func skipForward(minutes: Int) {
-        guard let player = player else { return }
-        
-        let currentTime = player.currentTime()
-        let currentTimeSeconds = currentTime.seconds
-        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
-        let newTime = CMTimeAdd(currentTime, skipInterval)
-
-        if let playerItem = playerItem {
-            let duration = playerItem.duration
-            if duration.isValid && !duration.isIndefinite {
-                let durationSeconds = duration.seconds
-                
-                let targetTimeSeconds: Double
-                if minutes == 15 || minutes == 30 {
-                    let newTimeSeconds = newTime.seconds
-                    let snappedSeconds = round(newTimeSeconds / 900) * 900
-                    targetTimeSeconds = min(snappedSeconds, durationSeconds)
-                } else {
-                    targetTimeSeconds = min(newTime.seconds, durationSeconds)
-                }
-                
-                let timeRemaining = durationSeconds - currentTimeSeconds
-                let skipAmount = Double(minutes * 60)
-                
-                if timeRemaining <= skipAmount || targetTimeSeconds >= durationSeconds {
-                    print("Skip would go past video end, dismissing and selecting next video")
-                    let currentVideo = self.video
-                    self.player?.pause()
-                    self.stopPlayerImmediately()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        self.onDismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.onVideoEnd(currentVideo)
-                        }
-                    }
-                    return
-                }
-                
-                let seekTime = CMTime(seconds: targetTimeSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-                
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            } else {
-                let finalTime: Double
-                if minutes == 15 || minutes == 30 {
-                    let snappedSeconds = round(newTime.seconds / 900) * 900
-                    finalTime = snappedSeconds
-                } else {
-                    finalTime = newTime.seconds
-                }
-                
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-                
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            }
-        } else {
-            let finalTime: Double
-            if minutes == 15 || minutes == 30 {
-                let snappedSeconds = round(newTime.seconds / 900) * 900
-                finalTime = snappedSeconds
-            } else {
-                finalTime = newTime.seconds
-            }
-            
-            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-            let seekTimeSeconds = seekTime.seconds
-            
-            isSeeking = true
-            withAnimation(.easeOut(duration: 0.3)) {
-                self.currentTime = seekTimeSeconds
-            }
-            
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                if completed {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        self.isSeeking = false
-                    }
-                    self.updateNowPlayingInfo()
-                }
-            }
+        if let target = retrySeekPosition {
+            seekToTime(target + Double(minutes * 60))
+            return
         }
+        guard let player else { return }
+        let position = player.currentTime().seconds
+        guard position.isFinite else { return }
+        let amount = Double(minutes * 60)
+        let requested = position + amount
+        let target = minutes == 15 || minutes == 30 ? round(requested / 900) * 900 : requested
+        let length = player.currentItem?.duration.seconds ?? .nan
+        if length.isFinite && length > 0 && (length - position <= amount || target >= length) {
+            let currentVideo = video
+            self.player?.pause()
+            stopPlayerImmediately()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self.onDismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.onVideoEnd(currentVideo) }
+            }
+            return
+        }
+        seekToTime(target)
     }
     
     private func loadVideoURL(for identifier: String) async -> URL? {
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
-        guard let asset = fetchResult.firstObject else {
-            print("Asset not found for identifier: \(identifier)")
-            return nil
-        }
-
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .automatic
-
-        // Add timeout to prevent indefinite hanging
-        let result = await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
-            group.addTask {
-                await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-                    PHImageManager.default().requestAVAsset(
-                        forVideo: asset,
-                        options: options
-                    ) { avAsset, _, info in
-                        if let info = info {
-                            if let error = info[PHImageErrorKey] as? Error {
-                                print("Error loading video: \(error.localizedDescription)")
-                            }
-                            if let cancelled = info[PHImageCancelledKey] as? Bool, cancelled {
-                                print("Video loading was cancelled")
-                            }
-                        }
-
-                        if let urlAsset = avAsset as? AVURLAsset {
-                            print("Successfully loaded video URL: \(urlAsset.url)")
-                            continuation.resume(returning: urlAsset.url)
-                        } else {
-                            print("Failed to get URL from AVAsset")
-                            continuation.resume(returning: nil)
-                        }
-                    }
-                }
-            }
-
-            // Timeout task
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 10_000_000_000) // 10 seconds
-                print("Video URL loading timed out for identifier: \(identifier)")
-                return nil
-            }
-
-            // Return first result (either URL or timeout)
-            guard let firstResult = await group.next() else {
-                return nil
-            }
-
-            group.cancelAll()
-            return firstResult
-        }
-
-        return result
+        let result = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        guard let asset = result.firstObject else { return nil }
+        return await PhotosVideoURLRequest.load(asset, networkAllowed: true, timeout: 10)
     }
 
     // MARK: - Bookmark Functions
 
     private func updateBookmarkState() {
-        isBookmarked = bookmarkManager.hasBookmark(videoIdentifier: assetIdentifier, timestamp: currentTime)
+        isBookmarked = !bookmarksInCurrentSegment().isEmpty
     }
 
     private func toggleBookmark() {
-        if isBookmarked {
-            bookmarkManager.removeBookmark(videoIdentifier: assetIdentifier, timestamp: currentTime)
-            updateBookmarkState()
+        let segmentBookmarks = bookmarksInCurrentSegment()
+
+        if segmentBookmarks.isEmpty {
+            bookmarkManager.addBookmark(videoIdentifier: assetIdentifier, timestamp: currentTime)
         } else {
-            // Pre-generate thumbnail from current video frame immediately
-            let bookmarkTimestamp = currentTime
+            segmentBookmarks.forEach(bookmarkManager.removeBookmark)
+        }
 
-            // CRITICAL: Generate thumbnail synchronously using priority task
-            Task { @MainActor in
-                let cache = VideoThumbnailCache.shared
+        updateBookmarkState()
+    }
 
-                // Generate thumbnail from the player (this is reasonably fast)
-                let thumbnail: UIImage?
-                if let player = player, playerItem != nil {
-                    thumbnail = await generateThumbnailFromPlayer(player: player, at: bookmarkTimestamp)
-                } else {
-                    // Fall back to cache-based generation
-                    thumbnail = await cache.thumbnail(for: assetIdentifier, at: bookmarkTimestamp)
-                }
-
-                // Store in cache if we got a thumbnail
-                if let thumbnail = thumbnail {
-                    await cache.storeThumbnail(thumbnail, for: assetIdentifier, at: bookmarkTimestamp)
-
-                    // CRITICAL: Ensure the cache write completes by doing a read-back
-                    // This guarantees the thumbnail is available when BookmarkScrubberView loads
-                    let _ = await cache.getCachedThumbnail(for: assetIdentifier, at: bookmarkTimestamp)
-
-                    // NOW add the bookmark - the thumbnail is definitely cached and readable
-                    bookmarkManager.addBookmark(videoIdentifier: assetIdentifier, timestamp: bookmarkTimestamp)
-                    updateBookmarkState()
-                } else {
-                    print("⚠️ Failed to generate thumbnail for bookmark")
-                }
-            }
+    private func bookmarksInCurrentSegment() -> [VideoBookmark] {
+        let currentSegmentIndex = bookmarkSegmentIndex(for: currentTime)
+        return bookmarkManager.bookmarks(for: assetIdentifier).filter {
+            bookmarkSegmentIndex(for: $0.timestamp) == currentSegmentIndex
         }
     }
 
-    private func generateThumbnailFromPlayer(player: AVPlayer, at timestamp: TimeInterval) async -> UIImage? {
-        guard let playerItem = player.currentItem else { return nil }
+    private func bookmarkSegmentIndex(for timestamp: TimeInterval) -> Int {
+        Int(normalizedBookmarkTime(timestamp) / bookmarkSegmentDuration)
+    }
 
-        let asset = playerItem.asset
-        let imageGenerator = AVAssetImageGenerator(asset: asset)
-        imageGenerator.appliesPreferredTrackTransform = true
-        imageGenerator.requestedTimeToleranceAfter = .zero
-        imageGenerator.requestedTimeToleranceBefore = .zero
-        imageGenerator.maximumSize = CGSize(width: 160, height: 120)
-
-        let time = CMTime(seconds: timestamp, preferredTimescale: 600)
-
-        do {
-            let cgImage = try await imageGenerator.image(at: time).image
-            return UIImage(cgImage: cgImage)
-        } catch {
-            print("Failed to generate thumbnail from player: \(error)")
-            return nil
+    private func normalizedBookmarkTime(_ timestamp: TimeInterval) -> TimeInterval {
+        let effectiveDuration = max(duration > 0 ? duration : video.duration, 0)
+        guard effectiveDuration > 0 else {
+            return max(timestamp, 0)
         }
+
+        return min(max(timestamp, 0), max(effectiveDuration - 0.001, 0))
     }
 
     private func navigateToPreviousBookmark() {
@@ -2066,7 +2625,14 @@ struct VideoPlayerDetailView: View {
     let allVideos: [VideoItem]
     let onVideoEnd: () -> Void
     @Environment(\.dismiss) var dismiss
+    @State private var isVisible = false
+    @State private var setupTask: Task<Void, Never>?
+    @State private var setupGeneration = UUID()
+    @State private var itemObservers = NotificationObserverBag()
     @State private var player: AVPlayer?
+    @State private var catalogPreparationTask: Task<Void, Never>?
+    @State private var preparationGeneration = UUID()
+    @State private var preparationWatchdog: Task<Void, Never>?
     @State private var playerItem: AVPlayerItem?
     @State private var timeObserver: Any?
     @State private var observer: PlayerObserver?
@@ -2077,6 +2643,11 @@ struct VideoPlayerDetailView: View {
     @State private var duration: Double = 0
     @State private var isDragging = false
     @State private var isSeeking = false
+    @State private var retryStatusObserver: NSKeyValueObservation?
+    @State private var retrySeekPosition: Double?
+    @State private var retryGeneration = UUID()
+    @State private var seekWatchdog: Task<Void, Never>?
+    @State private var seekError: String?
     @State private var wasPlayingBeforeBackground = false
     @State private var userPausedFromLockScreen = false
     @State private var userIntentionallyPaused = false // Track explicit user pause to prevent auto-resume conflicts
@@ -2092,6 +2663,11 @@ struct VideoPlayerDetailView: View {
     // Computed property for asset identifier used by bookmark controls
     private var assetIdentifier: String {
         video.assetIdentifier ?? video.id
+    }
+
+    /// Sound Check volume for this video (catalog mixes are measured under their catalog ID).
+    private var soundCheckVolume: Float {
+        SoundCheck.volume(for: video.catalogItem?.libraryID ?? assetIdentifier)
     }
     
     class PlayerObserver: NSObject {
@@ -2150,12 +2726,21 @@ struct VideoPlayerDetailView: View {
                 .onEnded { value in
                     if value.translation.height > 100 {
                         // Stop everything IMMEDIATELY - no delay
+                        isVisible = false
                         stopPlayerImmediately()
                         dismiss()
                     }
                 }
         )
+            .onReceive(CatalogMediaTransfer.shared.$states) { states in
+                guard isVisible else { return }
+                if let item = video.catalogItem, states[item.id]?.phase == .saving,
+                   player?.currentItem?.status == .failed {
+                    retryCatalogPlayback()
+                }
+            }
             .onAppear {
+                isVisible = true
                 setupPlayer()
                 
                 // Initialize bookmark state
@@ -2165,7 +2750,24 @@ struct VideoPlayerDetailView: View {
                 // Update bookmark state when time changes
                 updateBookmarkState()
             }
-            .onDisappear {
+            .overlay(alignment: .top) {
+            if let seekError {
+                HStack(spacing: 12) {
+                    Text(seekError).font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 4)
+                    Button("Retry") { retryCatalogPlayback() }
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal, 12)
+                .foregroundColor(.white)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 16)
+                .padding(.top, 64)
+            }
+        }
+        .onChange(of: isPlaying) { _, _ in saveVideoPlaybackState() }
+        .onDisappear {
                 // Stop player immediately when view disappears (backup in case Done wasn't called)
                 stopPlayerImmediately()
                 print("VideoPlayerDetailView disappeared - stopped playback")
@@ -2204,14 +2806,141 @@ struct VideoPlayerDetailView: View {
                 // Resume playback if we were playing before
                 if wasPlayingBeforeBackground && !userPausedFromLockScreen && !isInterrupted {
                     if let player = self.player, player.rate == 0 {
-                        player.play()
+                        if self.retrySeekPosition == nil { player.play() }
                         self.isPlaying = true
                     }
                 }
             }
         }
     
+    private func retryCatalogPlayback() {
+        let position = retrySeekPosition ?? currentTime
+        let target = position.isFinite ? max(0, position) : 0
+        let shouldPlay = isPlaying || (wasPlayingBeforeBackground && !userIntentionallyPaused
+            && !userPausedFromLockScreen && !isInterrupted)
+        stopPlayerImmediately()
+        retrySeekPosition = target
+        isPlaying = shouldPlay
+        wasPlayingBeforeBackground = shouldPlay
+        userIntentionallyPaused = !shouldPlay
+        setupPlayer()
+        observeCatalogRetryReadiness()
+    }
+
+    private func observeCatalogRetryReadiness() {
+        updateNowPlayingInfo()
+        guard seekError == nil, retrySeekPosition != nil, let replacement = player, let item = replacement.currentItem else { return }
+        retryGeneration = UUID()
+        let generation = retryGeneration
+        seekWatchdog?.cancel()
+        retryStatusObserver?.invalidate()
+        seekWatchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            failVideoSeek(replacement, generation: generation, message: "Couldn’t prepare this mix. Try again.")
+        }
+        retryStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak replacement] item, _ in
+            DispatchQueue.main.async {
+                guard let replacement, self.player === replacement, replacement.currentItem === item,
+                      self.retryGeneration == generation else { return }
+                if item.status == .readyToPlay {
+                    self.seekAfterCatalogRetry(replacement)
+                } else if item.status == .failed {
+                    self.failVideoSeek(replacement, generation: generation, message: "Couldn’t read this mix. Try again.")
+                }
+            }
+        }
+    }
+
+    private func failVideoSeek(_ replacement: AVPlayer, generation: UUID, message: String) {
+        guard player === replacement, retryGeneration == generation, retrySeekPosition != nil else { return }
+        preparationWatchdog?.cancel()
+        preparationWatchdog = nil
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        replacement.currentItem?.cancelPendingSeeks()
+        replacement.pause()
+        wasPlayingBeforeBackground = isPlaying
+        isPlaying = false
+        isSeeking = false
+        isDragging = false
+        seekError = message
+        updateNowPlayingInfo()
+    }
+
+    private var canSaveVideoPosition: Bool {
+        retrySeekPosition == nil && seekError == nil && !isSeeking && !isDragging &&
+        player?.currentItem?.status == .readyToPlay && currentTime.isFinite && currentTime >= 0
+    }
+
+    private func saveVideoPlaybackState() {
+        guard canSaveVideoPosition else { return }
+        PlaybackStateManager.shared.saveVideoPlayback(assetIdentifier: assetIdentifier, position: currentTime, isPlaying: isPlaying)
+    }
+
+
+    private func seekAfterCatalogRetry(_ replacement: AVPlayer) {
+        guard player === replacement, let requested = retrySeekPosition,
+              let item = replacement.currentItem, item.status == .readyToPlay else { return }
+        let length = item.duration.seconds
+        if length.isFinite && length > 0 { duration = length }
+        let target = length.isFinite && length > 0 ? min(requested, length) : requested
+        retrySeekPosition = target
+        retryGeneration = UUID()
+        let generation = retryGeneration
+        seekWatchdog?.cancel()
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        item.cancelPendingSeeks()
+        replacement.pause()
+        seekWatchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            failVideoSeek(replacement, generation: generation, message: "Couldn’t seek in this mix. Try again.")
+        }
+        item.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            DispatchQueue.main.async {
+                guard self.player === replacement, replacement.currentItem === item,
+                      self.retryGeneration == generation else { return }
+                let actual = item.currentTime().seconds
+                guard finished, item.status == .readyToPlay, actual.isFinite, actual >= 0 else {
+                    self.failVideoSeek(replacement, generation: generation, message: "Couldn’t seek in this mix. Try again.")
+                    return
+                }
+                self.preparationWatchdog?.cancel()
+                self.preparationWatchdog = nil
+                self.seekWatchdog?.cancel()
+                self.seekWatchdog = nil
+                self.seekError = nil
+                self.retrySeekPosition = nil
+                self.currentTime = actual
+                self.isSeeking = false
+                self.isDragging = false
+                if self.isPlaying && !self.isInterrupted && !self.userPausedFromLockScreen { replacement.play() }
+                self.saveVideoPlaybackState()
+                self.bookmarkManager.savePlaybackProgress(videoIdentifier: self.assetIdentifier, timestamp: actual)
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+
     private func stopPlayerImmediately() {
+        cancelVideoPreparation()
+        itemObservers.removeAll()
+        let ownedCurrentPlayer = player.map { VideoPlayerManager.shared.isCurrentPlayer($0) } ?? false
+        catalogPreparationTask?.cancel()
+        catalogPreparationTask = nil
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        player?.currentItem?.cancelPendingSeeks()
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        retrySeekPosition = nil
+        seekError = nil
+        isSeeking = false
+        isDragging = false
         print("Stopping player IMMEDIATELY - no delay")
         
         // Clean up player item observer FIRST (before replacing item)
@@ -2230,7 +2959,7 @@ struct VideoPlayerDetailView: View {
         }
         
         // Remove from shared manager IMMEDIATELY
-        VideoPlayerManager.shared.stopCurrentPlayer()
+        if let player { VideoPlayerManager.shared.stopCurrentPlayer(ifMatching: player) }
         
         // Clean up time observer IMMEDIATELY
         if let timeObserver = self.timeObserver {
@@ -2251,20 +2980,26 @@ struct VideoPlayerDetailView: View {
         // No background tasks to end - we don't use them anymore
         
         // Clean up remote command center IMMEDIATELY
-        let commandCenter = MPRemoteCommandCenter.shared()
-        commandCenter.playCommand.removeTarget(nil)
-        commandCenter.pauseCommand.removeTarget(nil)
-        commandCenter.togglePlayPauseCommand.removeTarget(nil)
-        commandCenter.stopCommand.removeTarget(nil)
-        commandCenter.skipForwardCommand.removeTarget(nil)
-        commandCenter.skipBackwardCommand.removeTarget(nil)
-        commandCenter.nextTrackCommand.removeTarget(nil)
-        commandCenter.previousTrackCommand.removeTarget(nil)
+        if ownedCurrentPlayer && NowPlayingSession.shared.file == nil {
+            let commandCenter = MPRemoteCommandCenter.shared()
+            commandCenter.playCommand.removeTarget(nil)
+            commandCenter.pauseCommand.removeTarget(nil)
+            commandCenter.togglePlayPauseCommand.removeTarget(nil)
+            commandCenter.stopCommand.removeTarget(nil)
+            commandCenter.skipForwardCommand.removeTarget(nil)
+            commandCenter.skipBackwardCommand.removeTarget(nil)
+            commandCenter.nextTrackCommand.removeTarget(nil)
+            commandCenter.previousTrackCommand.removeTarget(nil)
 
-        // Clear now playing info IMMEDIATELY
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        
-        // Reset state
+            // Clear now playing info IMMEDIATELY
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+
+        }
+
+        // Reset state and reject callbacks from the dismissed/replaced player.
+        self.player = nil
+        self.playerItem = nil
+        self.isPlaying = false
         self.wasPlayingBeforeBackground = false
         self.userPausedFromLockScreen = false
     }
@@ -2277,12 +3012,13 @@ struct VideoPlayerDetailView: View {
         // Observe player rate to update playing state
         rateObserver = player.observe(\.rate, options: [.new, .initial]) { player, _ in
             DispatchQueue.main.async {
+                guard self.player === player, self.retrySeekPosition == nil, self.seekError == nil, player.currentItem?.status == .readyToPlay else { return }
                 self.isPlaying = player.rate > 0
                 self.updateNowPlayingInfo()
                 
                 // Auto-resume if needed (without calling setActive)
                 if player.rate == 0 && self.wasPlayingBeforeBackground && !self.userPausedFromLockScreen && !self.isInterrupted {
-                    player.play()
+                    if self.retrySeekPosition == nil { player.play() }
                 }
             }
         }
@@ -2306,7 +3042,7 @@ struct VideoPlayerDetailView: View {
             
             // If player rate dropped to 0, immediately resume
             if player.rate == 0 {
-                player.play()
+                if self.retrySeekPosition == nil { player.play() }
             }
         }
         
@@ -2352,6 +3088,7 @@ struct VideoPlayerDetailView: View {
             DispatchQueue.main.async {
                 print("Lock screen play command received (DetailView)")
                 self.userPausedFromLockScreen = false
+                self.userIntentionallyPaused = false
                 self.wasPlayingBeforeBackground = true
                 self.isInterrupted = false
 
@@ -2362,8 +3099,9 @@ struct VideoPlayerDetailView: View {
                     print("Failed to activate audio session for play: \(error)")
                 }
 
-                self.player?.play()
+                if self.retrySeekPosition == nil { self.player?.play() }
                 self.isPlaying = true
+                if self.seekError != nil { self.retryCatalogPlayback() }
                 self.updateNowPlayingInfo()
             }
             return .success
@@ -2375,6 +3113,7 @@ struct VideoPlayerDetailView: View {
                 print("Lock screen pause command received (DetailView)")
                 // User manually paused from lock screen
                 self.userPausedFromLockScreen = true
+                self.userIntentionallyPaused = true
                 self.wasPlayingBeforeBackground = false
                 self.player?.pause()
                 self.isPlaying = false
@@ -2388,6 +3127,7 @@ struct VideoPlayerDetailView: View {
             DispatchQueue.main.async {
                 print("Lock screen stop command received (DetailView)")
                 self.userPausedFromLockScreen = true
+                self.userIntentionallyPaused = true
                 self.wasPlayingBeforeBackground = false
                 self.player?.pause()
                 self.isPlaying = false
@@ -2427,6 +3167,7 @@ struct VideoPlayerDetailView: View {
     
     private func updateNowPlayingInfo() {
         guard let player = player, let playerItem = playerItem else { return }
+        guard isVisible, VideoPlayerManager.shared.isCurrentPlayer(player), player.currentItem === playerItem else { return }
         
         // Only update if player item is ready
         guard playerItem.status == .readyToPlay else { return }
@@ -2434,7 +3175,7 @@ struct VideoPlayerDetailView: View {
         var nowPlayingInfo = [String: Any]()
         
         // Set app name as title
-        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue"
+        nowPlayingInfo[MPMediaItemPropertyTitle] = NowPlayingMetadata.appTitle
         
         let duration = playerItem.duration
         if duration.isValid && !duration.isIndefinite {
@@ -2442,7 +3183,9 @@ struct VideoPlayerDetailView: View {
         }
         
         let currentTime = player.currentTime()
-        if currentTime.isValid {
+        if let retrySeekPosition {
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = retrySeekPosition
+        } else if currentTime.isValid {
             nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime.seconds
         }
 
@@ -2523,16 +3266,129 @@ struct VideoPlayerDetailView: View {
         thumbnailUpdateTimer = nil
     }
     
+    private func cancelVideoPreparation() {
+        preparationGeneration = UUID()
+        setupGeneration = UUID()
+        catalogPreparationTask?.cancel()
+        catalogPreparationTask = nil
+        setupTask?.cancel()
+        setupTask = nil
+        preparationWatchdog?.cancel()
+        preparationWatchdog = nil
+    }
+
+    private func canCompleteVideoPreparation(_ generation: UUID, setup: UUID? = nil) -> Bool {
+        isVisible && preparationGeneration == generation &&
+        (setup == nil || setupGeneration == setup) && !Task.isCancelled
+    }
+
+    private func beginVideoPreparation() {
+        cancelVideoPreparation()
+        seekError = nil
+
+        if retrySeekPosition == nil {
+            isPlaying = !userIntentionallyPaused && !userPausedFromLockScreen && !isInterrupted
+            wasPlayingBeforeBackground = isPlaying
+        }
+        let generation = preparationGeneration
+        preparationWatchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(45)) } catch { return }
+            failVideoPreparation(generation, message: "Couldn’t prepare this mix. Try again.")
+        }
+    }
+
+    private func failVideoPreparation(_ generation: UUID, message: String) {
+        guard canCompleteVideoPreparation(generation) else { return }
+        let position = retrySeekPosition ?? currentTime
+        retrySeekPosition = position.isFinite && position >= 0 ? position : 0
+        let shouldPlay = isPlaying || (wasPlayingBeforeBackground && !userIntentionallyPaused
+            && !userPausedFromLockScreen && !isInterrupted)
+        cancelVideoPreparation()
+        retryGeneration = UUID()
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
+        retryStatusObserver?.invalidate()
+        retryStatusObserver = nil
+        player?.currentItem?.cancelPendingSeeks()
+        player?.pause()
+        wasPlayingBeforeBackground = shouldPlay
+        isPlaying = false
+        isSeeking = false
+        isDragging = false
+        seekError = message
+
+        updateNowPlayingInfo()
+    }
+
+    private func finishVideoPreparation(_ generation: UUID) {
+        guard canCompleteVideoPreparation(generation) else { return }
+        guard player?.currentItem != nil else {
+            failVideoPreparation(generation, message: "Couldn’t load this mix. Try again.")
+            return
+        }
+        if seekError != nil {
+            cancelVideoPreparation()
+            return
+        }
+        if retrySeekPosition == nil {
+            let position = currentTime
+            retrySeekPosition = position.isFinite && position >= 0 ? position : 0
+        }
+        if seekWatchdog == nil { observeCatalogRetryReadiness() }
+
+    }
+
+    private func restoreBackgroundVideoRequest() {
+        guard retrySeekPosition == nil, let item = video.catalogItem,
+              let request = NowPlayingSession.shared.consumeVideoReopen(item) else { return }
+        retrySeekPosition = request.position
+        currentTime = request.position
+        wasPlayingBeforeBackground = request.playing
+        userIntentionallyPaused = !request.playing
+        isPlaying = request.error == nil && request.playing
+        seekError = request.error
+    }
+
     private func setupPlayer() {
+        guard isVisible else { return }
+        beginVideoPreparation()
+        restoreBackgroundVideoRequest()
+        let generation = preparationGeneration
+        guard let item = video.catalogItem,
+              CatalogMediaTransfer.shared.localURL(for: item) == nil else {
+            setupPreparedPlayer()
+            return
+        }
+        catalogPreparationTask = Task {
+            _ = await CatalogLocalVideos.shared.check(item)
+            guard canCompleteVideoPreparation(generation) else { return }
+            catalogPreparationTask = nil
+            setupPreparedPlayer()
+            if retrySeekPosition != nil { observeCatalogRetryReadiness() }
+        }
+    }
+
+    private func setupPreparedPlayer() {
+        guard isVisible else { return }
+        let preparation = preparationGeneration
+        setupTask?.cancel()
+        setupGeneration = UUID()
+        let generation = setupGeneration
+        if video.duration.isFinite && video.duration > 0 { duration = video.duration }
         // Check if we need to load the actual video URL (lazy loading)
         if video.url.scheme == "placeholder", let assetIdentifier = video.assetIdentifier {
             // Load the actual video URL
-            Task {
+            setupTask = Task {
                 if let actualURL = await loadVideoURL(for: assetIdentifier) {
                     await MainActor.run {
+                        guard self.canCompleteVideoPreparation(preparation, setup: generation) else { return }
+                        self.setupTask = nil
                         let playerItem = AVPlayerItem(url: actualURL)
                         self.playerItem = playerItem
-                        self.player = AVPlayer(playerItem: playerItem)
+                        self.player = CuePlaybackPlayer(playerItem: playerItem)
+                        if let player = self.player {
+                            SoundCheck.apply(to: player, identifier: assetIdentifier, localURL: actualURL)
+                        }
                         
                         // Register with shared manager to ensure only one video plays at a time
                         VideoPlayerManager.shared.setCurrentPlayer(self.player)
@@ -2543,7 +3399,7 @@ struct VideoPlayerDetailView: View {
                         
                         // Ensure audio plays even when silent switch is on
                         self.player?.isMuted = false
-                        self.player?.volume = 1.0
+                        self.player?.volume = soundCheckVolume
                         
                         // Prevent player from pausing when app goes to background
                         self.player?.preventsDisplaySleepDuringVideoPlayback = true
@@ -2559,27 +3415,29 @@ struct VideoPlayerDetailView: View {
                         // Time observer is set up in setupTimeObserver()
 
                         // Update now playing info when item is ready
-                        NotificationCenter.default.addObserver(
+                        itemObservers.add(NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemNewErrorLogEntry,
                             object: playerItem,
                             queue: .main
                         ) { _ in
+                            guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
                             self.updateNowPlayingInfo()
-                        }
+                        })
 
                         // Observe when video ends to dismiss player
-                        NotificationCenter.default.addObserver(
+                        itemObservers.add(NotificationCenter.default.addObserver(
                             forName: .AVPlayerItemDidPlayToEndTime,
                             object: playerItem,
                             queue: .main
                         ) { _ in
+                            guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
                             print("Video ended, dismissing player")
                             self.player?.pause()
                             self.stopPlayerImmediately()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                                 self.dismiss()
                             }
-                        }
+                        })
 
                         // Update now playing info when item status changes
                         let playerObserver = PlayerObserver()
@@ -2604,25 +3462,28 @@ struct VideoPlayerDetailView: View {
 
                         // Get duration
                         let durationSeconds = playerItem.duration.seconds
-                        if durationSeconds.isFinite {
+                        if durationSeconds.isFinite && durationSeconds > 0 {
                             self.duration = durationSeconds
                         }
 
-                        self.player?.play()
-                        self.isPlaying = true
-                        self.wasPlayingBeforeBackground = true
+                        self.finishVideoPreparation(preparation)
                     }
                 } else {
-                    // Failed to load video URL
-                    print("Failed to load video URL for: \(assetIdentifier)")
+                    await MainActor.run {
+                        guard self.canCompleteVideoPreparation(preparation, setup: generation) else { return }
+                        self.failVideoPreparation(preparation, message: "This video may be in iCloud or unavailable. Try again.")
+                    }
                 }
             }
         } else {
             // Use the URL directly
             let url = video.url
-            let playerItem = AVPlayerItem(url: url)
+            let playerItem = video.catalogItem.map { CatalogMediaTransfer.shared.playerItem(for: $0) } ?? AVPlayerItem(url: url)
             self.playerItem = playerItem
-            player = AVPlayer(playerItem: playerItem)
+            player = CuePlaybackPlayer(playerItem: playerItem)
+            if let player, let item = video.catalogItem {
+                SoundCheck.apply(to: player, identifier: item.libraryID, localURL: CatalogMediaTransfer.shared.localURL(for: item))
+            }
             
             // Register with shared manager to ensure only one video plays at a time
             VideoPlayerManager.shared.setCurrentPlayer(player)
@@ -2633,7 +3494,7 @@ struct VideoPlayerDetailView: View {
             
             // Ensure audio plays even when silent switch is on
             player?.isMuted = false
-            player?.volume = 1.0
+            player?.volume = soundCheckVolume
             
             // Prevent player from pausing when app goes to background
             player?.preventsDisplaySleepDuringVideoPlayback = true
@@ -2649,27 +3510,29 @@ struct VideoPlayerDetailView: View {
             // Time observer is set up in setupTimeObserver()
 
             // Update now playing info when item is ready
-            NotificationCenter.default.addObserver(
+            itemObservers.add(NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemNewErrorLogEntry,
                 object: playerItem,
                 queue: .main
             ) { _ in
+                guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
                 self.updateNowPlayingInfo()
-            }
+            })
 
             // Observe when video ends to dismiss player
-            NotificationCenter.default.addObserver(
+            itemObservers.add(NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: playerItem,
                 queue: .main
             ) { _ in
+                guard self.isVisible, self.playerItem === playerItem, self.player?.currentItem === playerItem else { return }
                 print("Video ended, dismissing player")
                 self.player?.pause()
                 self.stopPlayerImmediately()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                     self.dismiss()
                 }
-            }
+            })
 
             // Update now playing info when item status changes
             let playerObserver = PlayerObserver()
@@ -2694,24 +3557,26 @@ struct VideoPlayerDetailView: View {
             
             // Get duration
             let durationSeconds = playerItem.duration.seconds
-            if durationSeconds.isFinite {
+            if durationSeconds.isFinite && durationSeconds > 0 {
                 self.duration = durationSeconds
             }
             
-            player?.play()
-            isPlaying = true
-            wasPlayingBeforeBackground = true
+            finishVideoPreparation(preparation)
         }
     }
     
     private func setupTimeObserver() {
         guard let player = player else { return }
+        if retrySeekPosition != nil { observeCatalogRetryReadiness() }
         
         let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
             // Don't update if dragging or seeking
-            guard !self.isDragging && !self.isSeeking else { return }
-            self.currentTime = time.seconds
+            guard self.player === player, self.retrySeekPosition == nil, self.seekError == nil,
+                  player.currentItem?.status == .readyToPlay, !self.isDragging && !self.isSeeking else { return }
+            let position = player.currentTime().seconds
+            guard position.isFinite, position >= 0 else { return }
+            self.currentTime = position
             
             // Update duration if needed
             if let playerItem = self.playerItem, playerItem.duration.isValid && !playerItem.duration.isIndefinite {
@@ -2724,7 +3589,13 @@ struct VideoPlayerDetailView: View {
     }
     
     private func togglePlayPause() {
-        guard let player = player else { return }
+        guard let player = player else {
+            isPlaying.toggle()
+            wasPlayingBeforeBackground = isPlaying
+            userIntentionallyPaused = !isPlaying
+            if isPlaying, seekError != nil { retryCatalogPlayback() }
+            return
+        }
 
         print("🎮 Toggle play/pause: current state isPlaying=\(isPlaying)")
 
@@ -2738,262 +3609,69 @@ struct VideoPlayerDetailView: View {
             print("▶️ User resuming playback")
             // Ensure audio is unmuted before playing
             player.isMuted = false
-            player.volume = 1.0
-            player.play()
+            player.volume = soundCheckVolume
+            if self.retrySeekPosition == nil { player.play() }
             isPlaying = true
             wasPlayingBeforeBackground = true
             userIntentionallyPaused = false // User explicitly played
         }
+        if isPlaying, seekError != nil { retryCatalogPlayback(); return }
+        saveVideoPlaybackState()
         updateNowPlayingInfo()
     }
     
     private func seekToTime(_ time: Double) {
-        guard let player = player else { return }
-
-        let seekTime = CMTime(seconds: time, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-            if completed {
-                // Don't update currentTime here - it's already set optimistically
-                // Wait a moment for the player to fully update before allowing time observer to resume
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    self.isDragging = false
-                    self.isSeeking = false
-                }
-                self.updateNowPlayingInfo()
-            }
+        guard time.isFinite, abs(time) < Double(Int64.max) / 600,
+              let player, let item = player.currentItem else { return }
+        if seekError != nil {
+            isPlaying = wasPlayingBeforeBackground && !userIntentionallyPaused && !userPausedFromLockScreen && !isInterrupted
         }
+        let target = max(0, time)
+        retrySeekPosition = target
+        seekError = nil
+        isSeeking = true
+        currentTime = target
+        player.pause()
+        if item.status == .readyToPlay { seekAfterCatalogRetry(player) }
+        else { observeCatalogRetryReadiness() }
+        updateNowPlayingInfo()
     }
 
     private func skipBackward(minutes: Int) {
-        guard let player = player else { return }
-        
-        let currentTime = player.currentTime()
-        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
-        var newTime = CMTimeSubtract(currentTime, skipInterval)
-        
-        // Ensure we don't go before the start
-        if CMTimeCompare(newTime, CMTime.zero) < 0 {
-            newTime = CMTime.zero
+        if let target = retrySeekPosition {
+            seekToTime(target - Double(minutes * 60))
+            return
         }
-        
-        // Get video duration to ensure we don't skip past the end
-        if let playerItem = playerItem {
-            let duration = playerItem.duration
-            if duration.isValid && !duration.isIndefinite {
-                // Snap to nearest 15-minute notch
-                let newTimeSeconds = max(newTime.seconds, 0)
-                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
-                let finalTime = max(snappedSeconds, 0)
-                
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                // Animate the circle to the new position
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-                
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            } else {
-                // Snap to nearest 15-minute notch
-                let newTimeSeconds = max(newTime.seconds, 0)
-                let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
-                let finalTime = max(snappedSeconds, 0)
-                
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                // Animate the circle to the new position
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-                
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            }
-        } else {
-            // Snap to nearest 15-minute notch
-            let newTimeSeconds = max(newTime.seconds, 0)
-            let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
-            let finalTime = max(snappedSeconds, 0)
-            
-            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-            let seekTimeSeconds = seekTime.seconds
-            
-            // Animate the circle to the new position
-            isSeeking = true
-            withAnimation(.easeOut(duration: 0.3)) {
-                self.currentTime = seekTimeSeconds
-            }
-
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                if completed {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        self.isSeeking = false
-                    }
-                    self.updateNowPlayingInfo()
-                }
-            }
-        }
+        guard let player else { return }
+        let position = player.currentTime().seconds
+        guard position.isFinite else { return }
+        let target = max(0, position - Double(minutes * 60))
+        seekToTime(round(target / 900) * 900)
     }
 
     private func skipForward(minutes: Int) {
-        guard let player = player else { return }
-        
-        let currentTime = player.currentTime()
-        let currentTimeSeconds = currentTime.seconds
-        let skipInterval = CMTime(seconds: Double(minutes * 60), preferredTimescale: currentTime.timescale)
-        let newTime = CMTimeAdd(currentTime, skipInterval)
-
-        // Get video duration to check if skip would go past the end
-        if let playerItem = playerItem {
-            let duration = playerItem.duration
-            if duration.isValid && !duration.isIndefinite {
-                let durationSeconds = duration.seconds
-                
-                // Calculate the target time after skipping
-                let targetTimeSeconds: Double
-                if minutes == 15 || minutes == 30 {
-                    // For 15m and 30m buttons, snap to nearest 15-minute notch
-                    let newTimeSeconds = newTime.seconds
-                    let snappedSeconds = round(newTimeSeconds / 900) * 900 // Round to nearest 15 minutes
-                    targetTimeSeconds = min(snappedSeconds, durationSeconds)
-                } else {
-                    // For 1m button, skip exactly the requested amount
-                    targetTimeSeconds = min(newTime.seconds, durationSeconds)
-                }
-                
-                // Check if the skip would go past the end (or reach the end)
-                // If we're already at or past the target time, or if target time >= duration, skip to next video
-                let timeRemaining = durationSeconds - currentTimeSeconds
-                let skipAmount = Double(minutes * 60)
-                
-                if timeRemaining <= skipAmount || targetTimeSeconds >= durationSeconds {
-                    // Skip would go past the end, so skip to next video
-                    onVideoEnd()
-                    return
-                }
-                
-                // Normal skip - seek to the target time
-                let seekTime = CMTime(seconds: targetTimeSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                // Animate the circle to the new position
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            } else {
-                // Duration not available, proceed with normal skip
-                let finalTime: Double
-                if minutes == 15 || minutes == 30 {
-                    let snappedSeconds = round(newTime.seconds / 900) * 900
-                    finalTime = snappedSeconds
-                } else {
-                    finalTime = newTime.seconds
-                }
-                
-                let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                let seekTimeSeconds = seekTime.seconds
-                
-                isSeeking = true
-                withAnimation(.easeOut(duration: 0.3)) {
-                    self.currentTime = seekTimeSeconds
-                }
-                
-                player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                    if completed {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            self.isSeeking = false
-                        }
-                        self.updateNowPlayingInfo()
-                    }
-                }
-            }
-        } else {
-            // No player item, proceed with normal skip
-            let finalTime: Double
-            if minutes == 15 || minutes == 30 {
-                let snappedSeconds = round(newTime.seconds / 900) * 900
-                finalTime = snappedSeconds
-            } else {
-                finalTime = newTime.seconds
-            }
-            
-            let seekTime = CMTime(seconds: finalTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-            let seekTimeSeconds = seekTime.seconds
-            
-            isSeeking = true
-            withAnimation(.easeOut(duration: 0.3)) {
-                self.currentTime = seekTimeSeconds
-            }
-            
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { completed in
-                if completed {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        self.isSeeking = false
-                    }
-                    self.updateNowPlayingInfo()
-                }
-            }
+        if let target = retrySeekPosition {
+            seekToTime(target + Double(minutes * 60))
+            return
         }
+        guard let player else { return }
+        let position = player.currentTime().seconds
+        guard position.isFinite else { return }
+        let amount = Double(minutes * 60)
+        let requested = position + amount
+        let target = minutes == 15 || minutes == 30 ? round(requested / 900) * 900 : requested
+        let length = player.currentItem?.duration.seconds ?? .nan
+        if length.isFinite && length > 0 && (length - position <= amount || target >= length) {
+            onVideoEnd()
+            return
+        }
+        seekToTime(target)
     }
 
     private func loadVideoURL(for identifier: String) async -> URL? {
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
-        guard let asset = fetchResult.firstObject else {
-            print("Asset not found for identifier: \(identifier)")
-            return nil
-        }
-
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .automatic // Use automatic for faster initial load
-
-        return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-            PHImageManager.default().requestAVAsset(
-                forVideo: asset,
-                options: options
-            ) { avAsset, _, info in
-                if let info = info {
-                    if let error = info[PHImageErrorKey] as? Error {
-                        print("Error loading video: \(error.localizedDescription)")
-                    }
-                }
-
-                if let urlAsset = avAsset as? AVURLAsset {
-                    print("Successfully loaded video URL: \(urlAsset.url)")
-                    continuation.resume(returning: urlAsset.url)
-                } else {
-                    print("Failed to get URL from AVAsset")
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
+        let result = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        guard let asset = result.firstObject else { return nil }
+        return await PhotosVideoURLRequest.load(asset, networkAllowed: true, timeout: 10)
     }
 
     // MARK: - Bookmark Functions
@@ -3005,4 +3683,32 @@ struct VideoPlayerDetailView: View {
 
 #Preview {
     VideoPlayerView()
+}
+
+/// Chooses a durable position and its associated listener intent before the item is ready.
+private enum VideoPlaybackRestoration {
+    static func target(slot: PlaybackState?, synced: Double, syncedDate: Date?, duration: Double) -> (position: Double, playing: Bool)? {
+        let validSlot = slot.flatMap { state in
+            state.position.isFinite && state.position >= 0 && state.position < Double(Int64.max) / 600 ? state : nil
+        }
+        if let state = validSlot, (syncedDate ?? .distantPast) <= state.timestamp {
+            return (state.position, state.wasPlaying)
+        }
+        if synced.isFinite, synced > 5, synced < Double(Int64.max) / 600,
+           !(duration.isFinite && duration > 0 && synced > duration - 10) {
+            return (synced, true)
+        }
+        return validSlot.map { ($0.position, $0.wasPlaying) }
+    }
+}
+
+/// Owns block-based NotificationCenter tokens so a SwiftUI view can remove them.
+final class NotificationObserverBag {
+    private var tokens: [NSObjectProtocol] = []
+    func add(_ token: NSObjectProtocol) { tokens.append(token) }
+    func removeAll() {
+        tokens.forEach(NotificationCenter.default.removeObserver)
+        tokens.removeAll()
+    }
+    deinit { tokens.forEach(NotificationCenter.default.removeObserver) }
 }

@@ -49,7 +49,7 @@ class AudioAnalyzer: ObservableObject {
     }
 
     deinit {
-        fftSetup = nil
+        if let fftSetup { vDSP_DFT_DestroySetup(fftSetup) }
     }
 
     // MARK: - FFT Setup
@@ -123,6 +123,14 @@ class AudioAnalyzer: ObservableObject {
     private func updateFromFFT() {
         useSimulation = false
         isActive = true
+        // Work on copies: writing @Published arrays element by element sent ~100 change
+        // notifications per update, each redrawing every observer.
+        var frequencyBands = self.frequencyBands
+        var waveformSamples = self.waveformSamples
+        defer {
+            self.frequencyBands = frequencyBands
+            self.waveformSamples = waveformSamples
+        }
 
         // Map FFT bins to frequency bands (logarithmic scale)
         let binCount = magnitudes.count
@@ -185,6 +193,12 @@ class AudioAnalyzer: ObservableObject {
     // MARK: - Simulated Data (fallback)
 
     private func generateSimulatedData() {
+        var frequencyBands = self.frequencyBands
+        var waveformSamples = self.waveformSamples
+        defer {
+            self.frequencyBands = frequencyBands
+            self.waveformSamples = waveformSamples
+        }
         let mainBeat = pow((sin(beatPhase * 2) + 1) / 2, 1.5)
         let subBeat = pow((sin(beatPhase * 4) + 1) / 2, 2.0)
         let drop = sin(dropPhase) > 0.9 ? Float(1.5) : Float(1.0)

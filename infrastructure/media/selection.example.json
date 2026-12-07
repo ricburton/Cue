@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "id": "replace-with-a-stable-uuid-or-slug",
+      "kind": "video",
+      "title": "Replace with an approved Cue title",
+      "artist": "Optional creator",
+      "path": "/absolute/path/to/explicitly-selected-cue-media.mp4",
+      "artworkPath": "/absolute/path/to/optional-artwork.jpg"
+    }
+  ]
+}

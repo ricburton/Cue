@@ -19,6 +19,7 @@ class AudioFileService: ObservableObject {
     @Published var isLoading = false
     @Published var importError: String?
 
+    private var catalogSubscription: AnyCancellable?
     private let storageKey = "savedAudioFiles"
     private let minimumDuration: TimeInterval = 3600 // 1 hour
 
@@ -44,6 +45,10 @@ class AudioFileService: ObservableObject {
 
     private init() {
         loadSavedFiles()
+        catalogSubscription = MediaCatalogStore.shared.$items.sink { [weak self] items in
+            guard let self else { return }
+            self.audioFiles = self.audioFiles.filter { $0.catalogItem == nil } + items.filter { $0.kind == .audio }.map(\.audioFile)
+        }
     }
 
     // MARK: - Persistence
@@ -56,15 +61,9 @@ class AudioFileService: ObservableObject {
 
         do {
             let files = try JSONDecoder().decode([AudioFile].self, from: data)
-            // Filter out inaccessible files
-            audioFiles = files.filter { file in
-                if file.isAccessible {
-                    return true
-                } else {
-                    print("AudioFileService: File no longer accessible: \(file.title)")
-                    return false
-                }
-            }
+            // Unavailable imports stay in the library. A temporarily locked or
+            // disconnected source must not be erased by a later catalog/import save.
+            audioFiles = files
             print("AudioFileService: Loaded \(audioFiles.count) files")
         } catch {
             print("AudioFileService: Failed to decode saved files: \(error)")
@@ -73,7 +72,7 @@ class AudioFileService: ObservableObject {
 
     private func saveFiles() {
         do {
-            let data = try JSONEncoder().encode(audioFiles)
+            let data = try JSONEncoder().encode(audioFiles.filter { $0.catalogItem == nil })
             UserDefaults.standard.set(data, forKey: storageKey)
             print("AudioFileService: Saved \(audioFiles.count) files")
         } catch {
@@ -231,6 +230,7 @@ class AudioFileService: ObservableObject {
     // MARK: - URL Resolution
 
     func resolveURL(for file: AudioFile) -> URL? {
+        if let item = file.catalogItem { return CatalogMediaTransfer.shared.localURL(for: item) ?? item.url }
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: file.fileBookmarkData,

@@ -19,19 +19,38 @@ actor VideoThumbnailCache {
     private init() {}
     
     /// Generate a cache key for a video at a specific timestamp
-    private func cacheKey(for assetIdentifier: String, at timestamp: TimeInterval) -> String {
-        return "\(assetIdentifier)_\(Int(timestamp))"
+    private func cacheKey(for source: VideoImageSource, at timestamp: TimeInterval) -> String {
+        return source.cacheKey(at: timestamp)
     }
     
     /// Check if thumbnail is already cached (fast check)
-    func getCachedThumbnail(for assetIdentifier: String, at timestamp: TimeInterval) async -> UIImage? {
-        let key = cacheKey(for: assetIdentifier, at: timestamp)
+    func getCachedThumbnail(for source: VideoImageSource, at timestamp: TimeInterval) async -> UIImage? {
+        let key = cacheKey(for: source, at: timestamp)
         return cache[key]
     }
 
+    /// Get preview timestamps for evenly-sized time segments.
+    func getPreviewTimestamps(for duration: TimeInterval, interval: TimeInterval) -> [TimeInterval] {
+        guard duration > 0 else { return [] }
+
+        let safeInterval = max(interval, 1)
+        let segmentCount = max(1, Int(ceil(duration / safeInterval)))
+
+        return (0..<segmentCount).map { index in
+            let startTime = Double(index) * safeInterval
+            let endTime = min(startTime + safeInterval, duration)
+
+            if endTime - startTime > 1 {
+                return startTime + 1
+            }
+
+            return max(startTime, endTime - 0.1)
+        }
+    }
+
     /// Get thumbnail for a video at a specific timestamp
-    func thumbnail(for assetIdentifier: String, at timestamp: TimeInterval) async -> UIImage? {
-        let key = cacheKey(for: assetIdentifier, at: timestamp)
+    func thumbnail(for source: VideoImageSource, at timestamp: TimeInterval) async -> UIImage? {
+        let key = cacheKey(for: source, at: timestamp)
 
         // Check if already cached
         if let cached = cache[key] {
@@ -45,11 +64,11 @@ actor VideoThumbnailCache {
 
         // Start new generation task
         let task = Task { () -> UIImage? in
-            let thumbnail = await generateThumbnail(for: assetIdentifier, at: timestamp)
+            let thumbnail = await generateThumbnail(for: source, at: timestamp)
             if let thumbnail = thumbnail {
-                await self.cacheThumbnail(thumbnail, for: key)
+                self.cacheThumbnail(thumbnail, for: key)
             }
-            await self.removeGenerationTask(for: key)
+            self.removeGenerationTask(for: key)
             return thumbnail
         }
 
@@ -58,8 +77,8 @@ actor VideoThumbnailCache {
     }
     
     /// Manually store a thumbnail in the cache
-    func storeThumbnail(_ thumbnail: UIImage, for assetIdentifier: String, at timestamp: TimeInterval) async {
-        let key = cacheKey(for: assetIdentifier, at: timestamp)
+    func storeThumbnail(_ thumbnail: UIImage, for source: VideoImageSource, at timestamp: TimeInterval) async {
+        let key = cacheKey(for: source, at: timestamp)
         cache[key] = thumbnail
         print("✅ Stored bookmark thumbnail in cache for key: \(key)")
     }
@@ -75,9 +94,21 @@ actor VideoThumbnailCache {
     }
     
     /// Generate thumbnail at specific timestamp
-    private func generateThumbnail(for assetIdentifier: String, at timestamp: TimeInterval) async -> UIImage? {
+    private func generateThumbnail(for source: VideoImageSource, at timestamp: TimeInterval) async -> UIImage? {
+        // Catalog viewers use the same downloaded ranges as playback, including
+        // timeline thumbnails; remote files never masquerade as Photos assets.
+        if let item = source.catalogItem {
+            let retainedItem: AVPlayerItem? = await MainActor.run {
+                guard CatalogMediaTransfer.shared.states[item.id] != nil || CatalogMediaTransfer.shared.localURL(for: item) != nil else { return nil }
+                return CatalogMediaTransfer.shared.playerItem(for: item)
+            }
+            guard let retainedItem else { return nil }
+            let image = await generateThumbnailFromAVAsset(retainedItem.asset, at: timestamp)
+            withExtendedLifetime(retainedItem) {}
+            return image
+        }
         // Fetch the PHAsset
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [source.assetIdentifier], options: nil)
         guard let asset = fetchResult.firstObject else { return nil }
         
         // Request AVAsset
@@ -144,12 +175,12 @@ actor VideoThumbnailCache {
     }
     
     /// Preload thumbnails for a video
-    func preloadThumbnails(for assetIdentifier: String, duration: TimeInterval) {
-        let timestamps = getThumbnailTimestamps(for: duration)
-        
+    func preloadThumbnails(for source: VideoImageSource, duration: TimeInterval) {
+        let timestamps = getPreviewTimestamps(for: duration, interval: 300)
+
         Task {
             for timestamp in timestamps {
-                _ = await thumbnail(for: assetIdentifier, at: timestamp)
+                _ = await thumbnail(for: source, at: timestamp)
             }
         }
     }
@@ -166,15 +197,15 @@ actor VideoThumbnailCache {
     }
     
     /// Clear cached thumbnails for a specific video
-    func clearCache(for assetIdentifier: String) {
+    func clearCache(for source: VideoImageSource) {
         // Remove all cached thumbnails for this asset
-        let keysToRemove = cache.keys.filter { $0.hasPrefix(assetIdentifier) }
+        let keysToRemove = cache.keys.filter { $0.hasPrefix("\(source.contentIdentifier.count):\(source.contentIdentifier)|") }
         for key in keysToRemove {
             cache.removeValue(forKey: key)
         }
         
         // Cancel any ongoing generation tasks for this asset
-        let tasksToCancel = generationTasks.filter { $0.key.hasPrefix(assetIdentifier) }
+        let tasksToCancel = generationTasks.filter { $0.key.hasPrefix("\(source.contentIdentifier.count):\(source.contentIdentifier)|") }
         for (key, task) in tasksToCancel {
             task.cancel()
             generationTasks.removeValue(forKey: key)

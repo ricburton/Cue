@@ -70,38 +70,54 @@ class VideoPreviewCache {
             completion(cachedURL)
             return
         }
-        
+
+        // Grid cells and the background pass can ask for the same preview at once; join the
+        // export in flight instead of starting another (which also deleted the first's file).
+        if inFlight[assetIdentifier] != nil {
+            inFlight[assetIdentifier]?.append(completion)
+            return
+        }
+        inFlight[assetIdentifier] = [completion]
+
         // Fetch the asset
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
         guard let asset = fetchResult.firstObject else {
-            completion(nil)
+            finish(assetIdentifier, nil)
             return
         }
-        
+
         // Request the video asset
         let options = PHVideoRequestOptions()
         options.deliveryMode = .fastFormat
         options.isNetworkAccessAllowed = false
-        
+
         PHImageManager.default().requestAVAsset(
             forVideo: asset,
             options: options
         ) { [weak self] avAsset, _, _ in
-            guard let self = self, let avAsset = avAsset else {
-                completion(nil)
+            guard let self else { return }
+            guard let avAsset else {
+                Task { @MainActor in self.finish(assetIdentifier, nil) }
                 return
             }
-            
+
             // Generate preview on background queue
             Task {
                 let previewURL = await self.createPreviewVideo(from: avAsset, assetIdentifier: assetIdentifier)
                 await MainActor.run {
-                    completion(previewURL)
+                    self.finish(assetIdentifier, previewURL)
                 }
             }
         }
     }
-    
+
+    private var inFlight: [String: [(URL?) -> Void]] = [:]
+
+    private func finish(_ assetIdentifier: String, _ url: URL?) {
+        let waiting = inFlight.removeValue(forKey: assetIdentifier) ?? []
+        waiting.forEach { $0(url) }
+    }
+
     /// Create a preview video from the source asset
     private func createPreviewVideo(from sourceAsset: AVAsset, assetIdentifier: String) async -> URL? {
         // Load duration asynchronously to avoid deprecation warning

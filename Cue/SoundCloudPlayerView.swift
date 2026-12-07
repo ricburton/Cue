@@ -576,9 +576,7 @@ struct SoundCloudPlayerView: View {
     }
     
     private func updateNowPlayingInfo() {
-        var nowPlayingInfo = [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyTitle] = "Cue - \(track.title)"
-        nowPlayingInfo[MPMediaItemPropertyArtist] = track.user?.username ?? "Unknown Artist"
+        var nowPlayingInfo = NowPlayingMetadata.info(title: track.title, artist: track.user?.username)
         nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
@@ -1060,7 +1058,7 @@ struct SoundCloudWidgetView: UIViewRepresentable {
             </html>
             """
 
-            webView.loadHTMLString(html, baseURL: URL(string: "https://w.soundcloud.com"))
+            SimulatorPlaybackPolicy.loadHTML(html, baseURL: URL(string: "https://w.soundcloud.com"), in: webView)
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

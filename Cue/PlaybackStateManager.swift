@@ -50,6 +50,15 @@ class PlaybackStateManager {
 
     private var autoSaveTimer: Timer?
     private var pendingState: PlaybackState?
+    /// Players report every ~0.5 s; the item (with embedded artwork) only needs encoding once.
+    private var encodedItem: (key: String, data: Data?)?
+
+    private func encodeOnce<T: Encodable>(_ value: T, key: String) -> Data? {
+        if let encodedItem, encodedItem.key == key { return encodedItem.data }
+        let data = try? JSONEncoder().encode(value)
+        encodedItem = (key, data)
+        return data
+    }
 
     private init() {
         startAutoSave()
@@ -69,12 +78,11 @@ class PlaybackStateManager {
             youtubeVideoData: nil
         )
         pendingState = state
-        print("Pending video state save: \(assetIdentifier) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func saveSoundCloudPlayback(track: SoundCloudTrack, position: Double, isPlaying: Bool) {
         // Encode the track for restoration
-        let trackData = try? JSONEncoder().encode(track)
+        let trackData = encodeOnce(track, key: "soundcloud:\(track.id)")
 
         let state = PlaybackState(
             source: .soundcloud,
@@ -87,12 +95,11 @@ class PlaybackStateManager {
             youtubeVideoData: nil
         )
         pendingState = state
-        print("Pending SoundCloud state save: \(track.title) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func saveYouTubePlayback(video: YouTubeVideo, position: Double, isPlaying: Bool) {
         // Encode the video for restoration
-        let videoData = try? JSONEncoder().encode(video)
+        let videoData = encodeOnce(video, key: "youtube:\(video.id)")
 
         let state = PlaybackState(
             source: .youtube,
@@ -105,12 +112,11 @@ class PlaybackStateManager {
             youtubeVideoData: videoData
         )
         pendingState = state
-        print("Pending YouTube state save: \(video.title) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func saveAudioFilePlayback(file: AudioFile, position: Double, isPlaying: Bool) {
         // Encode the audio file for restoration
-        let fileData = try? JSONEncoder().encode(file)
+        let fileData = encodeOnce(file, key: "audioFile:\(file.id)")
 
         let state = PlaybackState(
             source: .audioFile,
@@ -124,7 +130,6 @@ class PlaybackStateManager {
             audioFileData: fileData
         )
         pendingState = state
-        print("Pending AudioFile state save: \(file.title) at \(formatTime(position)) - playing: \(isPlaying)")
     }
 
     func getYouTubeVideo(from state: PlaybackState) -> YouTubeVideo? {
@@ -153,7 +158,7 @@ class PlaybackStateManager {
 
     // MARK: - Restore State
 
-    func getLastPlaybackState() -> PlaybackState? {
+    func getLastPlaybackState(includingPaused: Bool = false) -> PlaybackState? {
         guard let data = userDefaults.data(forKey: stateKey),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data) else {
             return nil
@@ -166,9 +171,9 @@ class PlaybackStateManager {
             return nil
         }
 
-        // Only restore if it was actively playing when the app was backgrounded/killed
-        // Don't restore if the user manually paused or dismissed
-        guard state.wasPlaying else {
+        // Automatic restoration requires active playback. Explicitly reopening an
+        // experiment mix can also resume the last deliberately paused position.
+        guard includingPaused || state.wasPlaying else {
             print("⏸️ Playback state found but was paused/dismissed, not restoring")
             return nil
         }
@@ -197,9 +202,18 @@ class PlaybackStateManager {
     private func flushPendingState() {
         guard let state = pendingState else { return }
 
+        // Catalog mixes also keep a per-mix position, which syncs to the Mac's Continue list.
+        // (The video player otherwise only fills this single last-playback slot.)
+        if state.source == .video || state.source == .audioFile {
+            let key = MomentsMediaIdentity.canonicalIdentifier(state.identifier)
+            if key.hasPrefix("catalog:") {
+                BookmarkManager.shared.savePlaybackProgress(videoIdentifier: key, timestamp: state.position)
+            }
+        }
         if let encoded = try? JSONEncoder().encode(state) {
             userDefaults.set(encoded, forKey: stateKey)
-            print("💾 Saved playback state: \(state.source.rawValue) - \(state.identifier) at \(formatTime(state.position))")
+            // Written; don't rewrite the same state every 5 s while idle.
+            pendingState = nil
         }
     }
 

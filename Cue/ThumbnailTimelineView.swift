@@ -9,7 +9,7 @@ import SwiftUI
 import AVFoundation
 
 struct ThumbnailTimelineView: View {
-    let assetIdentifier: String
+    let imageSource: VideoImageSource
     let duration: TimeInterval
     @Binding var currentTime: TimeInterval
     let onThumbnailTap: (TimeInterval) -> Void
@@ -69,8 +69,8 @@ struct ThumbnailTimelineView: View {
             )
             .onAppear {
                 scrollViewProxy = proxy
-                loadThumbnails()
             }
+            .task(id: imageSource.contentIdentifier) { await loadThumbnails() }
             .onChange(of: currentTime) { _, _ in
                 // Only auto-scroll if user isn't manually scrolling
                 if !userIsScrolling {
@@ -112,27 +112,18 @@ struct ThumbnailTimelineView: View {
         }
     }
     
-    private func loadThumbnails() {
-        Task {
-            let cache = VideoThumbnailCache.shared
-            let timestamps = await cache.getThumbnailTimestamps(for: duration)
-
-            // Initialize with placeholder thumbnails
-            await MainActor.run {
-                self.thumbnails = timestamps.map { (timestamp: $0, image: nil) }
-            }
-
-            // Load thumbnails asynchronously
-            for (index, timestamp) in timestamps.enumerated() {
-                let thumbnail = await cache.thumbnail(for: assetIdentifier, at: timestamp)
-                await MainActor.run {
-                    if index < self.thumbnails.count {
-                        self.thumbnails[index] = (timestamp: timestamp, image: thumbnail)
-                    }
-                }
-            }
+    private func loadThumbnails() async {
+        let cache = VideoThumbnailCache.shared
+        let timestamps = await cache.getThumbnailTimestamps(for: duration)
+        guard !Task.isCancelled else { return }
+        thumbnails = timestamps.map { (timestamp: $0, image: nil) }
+        for (index, timestamp) in timestamps.enumerated() {
+            let image = await cache.thumbnail(for: imageSource, at: timestamp)
+            guard !Task.isCancelled else { return }
+            if thumbnails.indices.contains(index) { thumbnails[index] = (timestamp, image) }
         }
     }
+
 }
 
 struct ThumbnailView: View {

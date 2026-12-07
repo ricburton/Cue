@@ -9,7 +9,7 @@ import SwiftUI
 import AVFoundation
 
 struct BookmarkScrubberView: View {
-    let assetIdentifier: String
+    let imageSource: VideoImageSource
     let duration: TimeInterval
     @Binding var currentTime: TimeInterval
     let bookmarks: [VideoBookmark]
@@ -22,6 +22,7 @@ struct BookmarkScrubberView: View {
     @State private var longPressedBookmarkId: UUID?
     @State private var scrollViewProxy: ScrollViewProxy?
     @State private var previousBookmarkCount = 0
+    @State private var loadedContentIdentifier: String?
 
     private let thumbnailWidth: CGFloat = 120
     private let thumbnailHeight: CGFloat = 90
@@ -96,41 +97,21 @@ struct BookmarkScrubberView: View {
             .onPreferenceChange(ScrollOffsetPreferenceKey.self) { value in
                 scrollOffset = value
             }
-            .onAppear {
-                scrollViewProxy = proxy
-                // Pre-populate thumbnails synchronously from cache on appear
-                Task {
-                    let cache = VideoThumbnailCache.shared
-                    for bookmark in bookmarks {
-                        if let cached = await cache.getCachedThumbnail(for: assetIdentifier, at: bookmark.timestamp) {
-                            bookmarkThumbnails[bookmark.id] = cached
-                        }
-                    }
-                    // Then load any missing ones
-                    await loadMissingThumbnails()
+            .onAppear { scrollViewProxy = proxy }
+            .task(id: "\(imageSource.contentIdentifier)|\(bookmarks.count)") {
+                if loadedContentIdentifier != imageSource.contentIdentifier {
+                    bookmarkThumbnails.removeAll()
+                    loadedContentIdentifier = imageSource.contentIdentifier
                 }
-            }
-            .task(id: bookmarks.count) {
-                // Use task(id:) to ensure thumbnails load before view updates
-                // This runs when bookmark count changes and WAITS for completion
                 let cache = VideoThumbnailCache.shared
-
-                // Identify new bookmarks (those not in our dictionary yet)
-                let newBookmarks = bookmarks.filter { bookmarkThumbnails[$0.id] == nil }
-
-                // For each new bookmark, try to load from cache first
-                for bookmark in newBookmarks {
-                    if let cached = await cache.getCachedThumbnail(for: assetIdentifier, at: bookmark.timestamp) {
-                        bookmarkThumbnails[bookmark.id] = cached
-                        print("✅ Loaded cached thumbnail for new bookmark at \(bookmark.timestamp)")
-                    } else {
-                        print("⚠️ No cached thumbnail found for bookmark at \(bookmark.timestamp), will generate")
-                    }
+                for bookmark in bookmarks where bookmarkThumbnails[bookmark.id] == nil {
+                    let cached = await cache.getCachedThumbnail(for: imageSource, at: bookmark.timestamp)
+                    guard !Task.isCancelled else { return }
+                    if let cached { bookmarkThumbnails[bookmark.id] = cached }
                 }
-
-                // Then trigger background generation for any still missing
                 await loadMissingThumbnails()
             }
+
         }
     }
 
@@ -147,7 +128,7 @@ struct BookmarkScrubberView: View {
 
                 group.addTask {
                     // Generate thumbnail if not cached
-                    if let thumbnail = await cache.thumbnail(for: self.assetIdentifier, at: bookmark.timestamp) {
+                    if let thumbnail = await cache.thumbnail(for: self.imageSource, at: bookmark.timestamp) {
                         return (bookmark.id, thumbnail)
                     }
                     return nil
@@ -156,6 +137,7 @@ struct BookmarkScrubberView: View {
 
             // Collect results as they complete
             for await result in group {
+                guard !Task.isCancelled else { group.cancelAll(); return }
                 if let (bookmarkId, thumbnail) = result {
                     bookmarkThumbnails[bookmarkId] = thumbnail
                 }
@@ -165,7 +147,7 @@ struct BookmarkScrubberView: View {
 
     private func generateThumbnail(at timestamp: TimeInterval) async -> UIImage? {
         let cache = VideoThumbnailCache.shared
-        return await cache.thumbnail(for: assetIdentifier, at: timestamp)
+        return await cache.thumbnail(for: imageSource, at: timestamp)
     }
 }
 

@@ -1,0 +1,22 @@
+{
+  "publicBaseURL": "https://media.example.com",
+  "primary": {
+    "endpointURL": "https://ACCOUNT_ID.r2.cloudflarestorage.com",
+    "region": "auto",
+    "bucket": "cue-media-public",
+    "accessKeyEnv": "CUE_R2_ACCESS_KEY_ID",
+    "secretKeyEnv": "CUE_R2_SECRET_ACCESS_KEY"
+  },
+  "backup": {
+    "endpointURL": "https://ACCOUNT_ID.r2.cloudflarestorage.com",
+    "region": "auto",
+    "bucket": "cue-media-originals-private",
+    "accessKeyEnv": "CUE_R2_BACKUP_ACCESS_KEY_ID",
+    "secretKeyEnv": "CUE_R2_BACKUP_SECRET_ACCESS_KEY"
+  },
+  "stream": {
+    "accountID": "ACCOUNT_ID",
+    "tokenEnv": "CUE_CLOUDFLARE_API_TOKEN"
+  },
+  "backupFailureBoundary": "Separate private R2 bucket and immutable snapshots; same Cloudflare account/provider. Keep local originals."
+}
