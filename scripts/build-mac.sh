@@ -12,11 +12,11 @@ command -v xcodegen >/dev/null 2>&1 || { echo "error: XcodeGen is required (brew
 mirror="${CUE_MAC_SOURCE_MIRROR:-$HOME/Library/Developer/Cue-mac-src}"
 derived="${CUE_MAC_DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData/Cue-mac}"
 mkdir -p "$mirror/Cue"
-rsync -a --delete CueMac Config "$mirror/"
+rsync -a --delete CueMac CueMobile Config "$mirror/"
 rsync -a project.yml "$mirror/"
 if [[ -f Local.xcconfig ]]; then rsync -a Local.xcconfig "$mirror/"; else rm -f "$mirror/Local.xcconfig"; fi
 # Shared sources compiled into the Mac target (see project.yml).
-rsync -a --delete Cue/Spotify "$mirror/Cue/"
+rsync -a --delete Cue/Assets.xcassets Cue/Spotify "$mirror/Cue/"
 rsync -a Cue/PhotosVideoURLRequest.swift Cue/VideoBookmark.swift "$mirror/Cue/"
 rsync -a Cue/MomentsSyncState.swift Cue/MomentsSyncClient.swift Cue/MomentsSyncSettingsView.swift "$mirror/Cue/"
 rsync -a Cue/ListeningLog.swift Cue/ListeningStatsView.swift Cue/SoundCheck.swift Cue/TrackIdentifier.swift Cue/CueHandoff.swift Cue/MomentClip.swift Cue/TracklistImport.swift Cue/HighlightsMode.swift "$mirror/Cue/"

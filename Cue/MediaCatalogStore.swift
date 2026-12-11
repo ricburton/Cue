@@ -86,6 +86,7 @@ final class MediaCatalogStore: ObservableObject {
         do {
             var request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 30)
             request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("ios", forHTTPHeaderField: "X-Cue-Client")
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let response = response as? HTTPURLResponse, response.statusCode == 200,
                   data.count <= 10 * 1_024 * 1_024 else { throw CatalogValidationError.invalidCatalog }

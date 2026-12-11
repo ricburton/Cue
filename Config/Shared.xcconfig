@@ -3,7 +3,7 @@ BUNDLE_PREFIX = com.example
 DEVELOPMENT_TEAM =
 
 // Empty expansion preserves the URL's double slash in xcconfig syntax.
-CUE_CATALOG_URL = https:/$()/cuemix.app/catalog.json
+CUE_CATALOG_URL = https:/$()/cue-personal-library.robotics-news.workers.dev/cue/catalog.json
 
 // Public Spotify app identifier. Override in Local.xcconfig after registration.
 CUE_SPOTIFY_CLIENT_ID =

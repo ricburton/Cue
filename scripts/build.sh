@@ -9,7 +9,7 @@ command -v xcodegen >/dev/null 2>&1 || { echo "error: XcodeGen is required (brew
 mirror="${CUE_SOURCE_MIRROR:-$HOME/Library/Developer/Cue-src}"
 derived="${CUE_SIM_DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData/Cue-simulator}"
 mkdir -p "$mirror"
-rsync -a --delete --exclude .DS_Store Cue CueMac Config "$mirror/"
+rsync -a --delete --exclude .DS_Store Cue CueMobile CueMac Config "$mirror/"
 rsync -a project.yml "$mirror/"
 if [[ -f Local.xcconfig ]]; then rsync -a Local.xcconfig "$mirror/"; else rm -f "$mirror/Local.xcconfig"; fi
 cd "$mirror"

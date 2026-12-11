@@ -55,7 +55,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 xcodebuild \
   -project Cue.xcodeproj \
-  -scheme Cue \
+  -scheme "${CUE_RELEASE_SCHEME:-Cue Music}" \
   -configuration Release \
   -destination 'generic/platform=iOS' \
   -derivedDataPath "$WORK/DerivedData" \
