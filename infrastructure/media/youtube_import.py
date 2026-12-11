@@ -43,7 +43,7 @@ VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 ACTIVE = {"queued", "resolving", "downloading", "downloaded", "backingUp"}
 PUBLIC_FIELDS = {"id", "url", "videoID", "title", "phase", "progress", "localPath",
                  "duration", "error", "backupVersion", "createdAt", "updatedAt", "provider", "kind", "trackID",
-                 "childIDs", "parentIDs", "independentlyRequested", "totalCount", "completedCount", "failedCount", "unavailableCount"}
+                 "childIDs", "parentIDs", "independentlyRequested", "totalCount", "localCount", "completedCount", "failedCount", "unavailableCount"}
 SOUNDCLOUD_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}
 SOUNDCLOUD_SHORT_HOSTS = {"on.soundcloud.com", "soundcloud.app.goo.gl"}
 AUDIO_EXTENSIONS = {"m4a", "mp3", "wav", "aif", "aiff", "aac", "flac", "caf"}
@@ -657,6 +657,9 @@ def run_job(job, config, emit, download=download_media, backup=backup_video):
         job = {**job, **local}
         # Persist/present local readiness before the first private cloud operation.
         emit({**local, "phase": "downloaded", "progress": 1})
+        if not (config.get("backupConfig") or config.get("backupEnvFile")):
+            emit({"phase": "savedLocally", "progress": 1})
+            return
         emit({"phase": "backingUp", "progress": 0})
         version = backup(job, config)
         emit({"phase": "complete", "progress": 1, "backupVersion": version})
@@ -752,7 +755,7 @@ class JobQueue:
                    "phase": "queued", "createdAt": now(), "updatedAt": now(), "_attempt": 0,
                    "independentlyRequested": True, "parentIDs": []}
             if kind == "playlist":
-                job.update(childIDs=[], totalCount=0, completedCount=0, failedCount=0, unavailableCount=0, _expanded=False)
+                job.update(childIDs=[], totalCount=0, localCount=0, completedCount=0, failedCount=0, unavailableCount=0, _expanded=False)
             self.jobs.append(job)
             self.save()
             self.wake.set()
@@ -781,7 +784,8 @@ class JobQueue:
                 self.save()
                 if self.active_id in stop_ids and self.process:
                     stop_process(self.process)
-            elif action == "retry" and job["phase"] in ("failed", "cancelled", "partial"):
+            elif action == "retry" and (job["phase"] in ("failed", "cancelled", "partial")
+                                        or (job["phase"] == "savedLocally" and backup_configured(self.config))):
                 self.retry_job(job)
                 if job.get("kind") == "playlist":
                     if job.get("unavailableCount", 0) or not job.get("_expanded"):
@@ -789,8 +793,11 @@ class JobQueue:
                         # entries until the replacement listing commits atomically.
                         job["_expanded"] = False
                     else:
+                        retry_phases = {"failed", "cancelled"}
+                        if backup_configured(self.config):
+                            retry_phases.add("savedLocally")
                         for child in self.jobs:
-                            if child["id"] in job.get("childIDs", []) and child["phase"] in ("failed", "cancelled"):
+                            if child["id"] in job.get("childIDs", []) and child["phase"] in retry_phases:
                                 self.retry_job(child)
                         job["phase"] = "downloading"
                 self.refresh_parents()
@@ -810,22 +817,27 @@ class JobQueue:
                 continue
             children = [by_id.get(i) for i in parent.get("childIDs", [])]
             completed = sum(c is not None and c["phase"] == "complete" for c in children)
+            local = sum(c is not None and bool(c.get("localPath")) for c in children)
+            locally_finished = sum(c is not None and c["phase"] == "savedLocally" for c in children)
             failed = sum(c is None or c["phase"] in ("failed", "cancelled") for c in children)
             unavailable = parent.get("unavailableCount", 0)
             total = len(children) + unavailable
-            previous = (parent.get("completedCount"), parent.get("failedCount"), parent["phase"])
-            parent.update(totalCount=total, completedCount=completed, failedCount=failed,
-                          progress=completed / total if total else 0)
+            previous = (parent.get("localCount"), parent.get("completedCount"), parent.get("failedCount"), parent["phase"])
+            parent.update(totalCount=total, localCount=local, completedCount=completed, failedCount=failed,
+                          progress=(completed + locally_finished) / total if total else 0)
             if parent["phase"] != "cancelled":
                 if any(c is not None and c["phase"] in ACTIVE for c in children):
                     parent["phase"] = "downloading"
                 elif total and completed == total:
                     parent["phase"] = "complete"
                     parent.pop("error", None)
+                elif total and completed + locally_finished == total:
+                    parent["phase"] = "savedLocally"
+                    parent.pop("error", None)
                 else:
                     parent["phase"] = "partial" if total else "failed"
-                    parent["error"] = f"{completed} backed up, {failed} failed or cancelled, {unavailable} unavailable. Retry to continue."
-            if previous != (completed, failed, parent["phase"]):
+                    parent["error"] = f"{local} saved locally, {completed} backed up, {failed} failed or cancelled, {unavailable} unavailable. Retry to continue."
+            if previous != (local, completed, failed, parent["phase"]):
                 parent["updatedAt"] = now()
 
     def commit_expansion(self, parent, event):
@@ -855,7 +867,7 @@ class JobQueue:
                 child = {**entry, "id": str(uuid.uuid4()), "phase": "queued", "createdAt": now(), "updatedAt": now(),
                          "_attempt": 0, "independentlyRequested": False, "parentIDs": []}
                 staged.append(child)
-            elif child["phase"] in ("failed", "cancelled", "complete"):
+            elif child["phase"] in ("failed", "cancelled", "complete", "savedLocally"):
                 # A new explicit playlist request re-verifies saved bytes and
                 # private receipts in the worker; it never trusts a stale path.
                 self.retry_job(child)

@@ -274,6 +274,19 @@ class PlaylistImportTests(unittest.TestCase):
         self.assertEqual(child["phase"], "queued")
         self.assertEqual(self.queue.next_job()["id"], child["id"])
 
+    def test_playlist_counts_local_saves_separately_from_cloud_backups(self):
+        parent = self.add()
+        first, second = self.expand(parent, [video(), video("abcdefghI_2")])
+        self.queue.apply_event(first, {"phase": "complete", "localPath": "/saved/a"})
+        self.queue.apply_event(second, {"phase": "savedLocally", "localPath": "/saved/b"})
+        self.assertEqual((parent["phase"], parent["localCount"], parent["completedCount"]),
+                         ("savedLocally", 2, 1))
+        self.assertEqual(self.queue.mutate(parent["id"], "retry")["phase"], "savedLocally")
+        with patch.object(y, "backup_configured", return_value=True):
+            self.queue.mutate(parent["id"], "retry")
+        self.assertEqual((first["phase"], second["phase"], parent["phase"]),
+                         ("complete", "queued", "downloading"))
+
     def test_completed_playlist_resubmission_refreshes_and_reuses_existing_child(self):
         parent = self.add()
         first = self.expand(parent, [video()])[0]
@@ -299,6 +312,7 @@ class PlaylistImportTests(unittest.TestCase):
         self.assertEqual((parent["phase"], parent["completedCount"]), ("downloading", 0))
 
     def test_complete_master_recheck_does_not_download_again(self):
+        self.config["backupConfig"] = str(self.root / "fixture-provider.json")
         FakeDownloader.calls, FakeDownloader.info = [], None
         child = self.add(VIDEO_URL)
         local = y.download_video(child, self.config, lambda event: None, FakeDownloader, lambda *args: 4.0)

@@ -159,6 +159,7 @@ class SoundCloudImportTests(unittest.TestCase):
             self.assertEqual(list((self.root / "audio").rglob("*.m4a")), [])
 
     def test_audio_recovery_and_backup_retry_do_not_redownload_or_change_file(self):
+        self.config["backupConfig"] = str(self.root / "fixture-provider.json")
         job = self.job()
         events = []
         def emit(event):

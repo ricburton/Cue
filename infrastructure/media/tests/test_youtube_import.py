@@ -116,6 +116,7 @@ class YouTubeImportTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.root / "state" / name).stat().st_mode), 0o600)
 
     def test_finished_file_is_verified_before_local_ready_then_backed_up(self):
+        self.configure_backup()
         job = self.job()
         events = []
         def emit(event):
@@ -137,6 +138,7 @@ class YouTubeImportTests(unittest.TestCase):
         self.assertIsNone(FakeDownloader.calls[0]["cookiesfrombrowser"])
 
     def test_backup_failure_and_retry_reuses_identical_local_file(self):
+        self.configure_backup()
         job = self.job()
         emit = lambda event: self.queue.apply_event(job, event)
         def failure(*args):
@@ -153,6 +155,7 @@ class YouTubeImportTests(unittest.TestCase):
         self.assertEqual(catalog.identity(path), original_identity)
 
     def test_known_protected_downloader_error_is_safe_and_stops_before_backup(self):
+        self.configure_backup()
         DownloadError = type("DownloadError", (Exception,), {})
         for provider in ("youtube", "soundcloud"):
             with self.subTest(provider=provider):
@@ -204,12 +207,24 @@ class YouTubeImportTests(unittest.TestCase):
         self.queue.apply_event(job, {"phase": "failed", "error": "old worker"}, attempt=0)
         self.assertEqual(job["phase"], "queued")
 
-    def test_no_backup_configuration_keeps_download_with_actionable_error(self):
+    def test_local_only_download_can_be_backed_up_later_without_downloading_again(self):
+        job = self.job()
+        y.run_job(job, self.config, lambda event: self.queue.apply_event(job, event), self.download)
+        self.assertEqual(job["phase"], "savedLocally")
+        self.assertTrue(Path(job["localPath"]).is_file())
+        self.assertEqual(self.queue.mutate(job["id"], "retry")["phase"], "savedLocally")
+        self.configure_backup()
+        self.assertEqual(self.queue.mutate(job["id"], "retry")["phase"], "queued")
+        y.run_job(job, self.config, lambda event: self.queue.apply_event(job, event), self.download, lambda *_: "e" * 64)
+        self.assertEqual(job["phase"], "complete")
+        self.assertEqual(len(FakeDownloader.calls), 1)
+
+    def test_missing_configured_store_is_a_backup_failure(self):
+        self.config["backupConfig"] = str(self.root / "missing.json")
         job = self.job()
         y.run_job(job, self.config, lambda event: self.queue.apply_event(job, event), self.download)
         self.assertEqual(job["phase"], "failed")
         self.assertIn("Configure Cue server backup", job["error"])
-        self.assertTrue(Path(job["localPath"]).is_file())
 
     def test_live_and_playlist_metadata_are_rejected(self):
         for extra in ({"is_live": True}, {"live_status": "is_upcoming"}, {"entries": []}):
