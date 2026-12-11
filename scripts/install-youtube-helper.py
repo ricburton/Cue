@@ -108,6 +108,17 @@ def install(args: argparse.Namespace) -> None:
         raise InstallError("Run this installer as the signed-in Mac user, without sudo")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+", args.bundle_id):
         raise InstallError("bundle-id must be the app's reverse-DNS identifier")
+    home = Path.home()
+    helper = private_directory(home / "Library" / "Application Support" / "Cue YouTube")
+    configuration = helper / "config.json"
+    if configuration.exists() and not any((args.backup_config, args.backup_env, args.backup_state)):
+        try:
+            previous = json.loads(existing_file(str(configuration), secret=True).read_text())
+            args.backup_config = previous.get("backupConfig")
+            args.backup_env = previous.get("backupEnvFile")
+            args.backup_state = previous.get("backupStateDirectory")
+        except (ValueError, AttributeError, OSError):
+            raise InstallError("Existing helper configuration is unreadable; it has been left in place") from None
     if bool(args.backup_config) != bool(args.backup_env):
         raise InstallError("Supply both --backup-config and --backup-env, or neither")
     if args.backup_state and not args.backup_config:
@@ -137,14 +148,14 @@ def install(args: argparse.Namespace) -> None:
         raise InstallError("Run this installer from a complete Cue checkout containing youtube_import.py")
     python = executable(args.python)
     command([str(python), "-c", "import sys; sys.exit(sys.version_info < (3, 10))"], "Python version check")
-    ffmpeg = executable("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").is_file() else "ffmpeg")
+    ffmpeg = executable(shutil.which("ffmpeg") or
+                        next((path for path in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg")
+                              if os.access(path, os.X_OK)), "ffmpeg"))
     ffprobe = ffmpeg.with_name("ffprobe")
     if not ffprobe.is_file() or not os.access(ffprobe, os.X_OK):
         raise InstallError("ffprobe must be installed alongside ffmpeg")
     javascript = javascript_runtime()
 
-    home = Path.home()
-    helper = private_directory(home / "Library" / "Application Support" / "Cue YouTube")
     code = private_directory(helper / "code")
     logs = private_directory(helper / "logs")
     state = private_directory(helper / "state")
@@ -193,7 +204,6 @@ def install(args: argparse.Namespace) -> None:
         config.update(backupConfig=str(config_path), backupEnvFile=str(env_path))
     if backup_state:
         config["backupStateDirectory"] = str(backup_state)
-    configuration = helper / "config.json"
     atomic_private_file(configuration, json.dumps(config, indent=2).encode() + b"\n")
 
     search_path = list(dict.fromkeys([str(environment / "bin"), str(ffmpeg.parent), str(javascript.parent),
@@ -201,7 +211,7 @@ def install(args: argparse.Namespace) -> None:
     agent = {"Label": LABEL,
              "ProgramArguments": [str(venv_python), str(code / "youtube_import.py"), "--config", str(configuration)],
              "WorkingDirectory": str(helper), "RunAtLoad": True, "KeepAlive": True,
-             "ThrottleInterval": 10, "ProcessType": "Background", "Umask": 0o077,
+             "ThrottleInterval": 10, "ProcessType": "Standard", "Umask": 0o077,
              "EnvironmentVariables": {"PATH": ":".join(search_path), "PYTHONUNBUFFERED": "1",
                                       "SSL_CERT_FILE": certificate_bundle, "AWS_CA_BUNDLE": certificate_bundle},
              "StandardOutPath": str(logs / "helper.log"), "StandardErrorPath": str(logs / "helper-error.log")}

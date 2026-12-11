@@ -320,6 +320,15 @@ struct MixGridView: View {
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
         .safeAreaInset(edge: .top, spacing: 0) {
+            if (kind == .videos || kind == .audio || kind == .all), library.minimumDuration > 0 {
+                HStack {
+                    Text("Minimum length: " + formatClock(library.minimumDuration))
+                    Spacer()
+                    Button("Show any length") { library.minimumDuration = 0 }
+                }
+                .padding(.horizontal, 24).padding(.vertical, 8)
+                .background(.bar)
+            }
             if (kind == .videos || kind == .audio || kind == .all),
                !library.isLoading, library.checkingCount == 0, library.uncheckedMusicCount > 0 {
                 HStack(spacing: 12) {
@@ -342,14 +351,14 @@ struct MixGridView: View {
                 .padding(.vertical, 12)
                 .background(.bar)
             }
-            if (kind == .videos || kind == .audio || kind == .all), serverCatalog.lastError != nil {
+            if (kind == .videos || kind == .audio || kind == .all), let error = serverCatalog.lastError {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.icloud")
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Couldn’t refresh the Cue server.")
                             .font(.callout.weight(.medium))
-                        Text("Saved mixes are still available.")
+                        Text(error)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

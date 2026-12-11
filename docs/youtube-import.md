@@ -131,8 +131,9 @@ yt-dlp at runtime. Installed package versions are recorded in
 For an install without starting the service, add `--install-no-start`. It leaves
 this helper stopped, including when upgrading an existing installation. To
 select a Python interpreter explicitly, add `--python /absolute/path/python3`.
-Both backup arguments may be omitted for download-only development; that does
-not constitute a working server-backup installation.
+A first install with no backup arguments runs in download-only mode. On
+reinstall, omitting backup arguments preserves the existing backup configuration
+and receipts. To replace the backup settings, pass both backup arguments explicitly.
 
 The required dependency group includes yt-dlp's YouTube challenge scripts.
 JavaScript runtime requirements and yt-dlp package updates follow the

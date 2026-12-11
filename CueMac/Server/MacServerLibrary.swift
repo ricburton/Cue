@@ -65,6 +65,7 @@ final class MacServerLibrary: ObservableObject {
     private var isDeduping = false
     private var dedupAgain = false
     private var scheduled: Task<Void, Never>?
+    private var localInventoryReady = false
     private var initialDiscovery: Task<Void, Never>?
     /// Photos local identifier → original file on this Mac (nil when only in iCloud).
     private var photoFiles: [String: URL?] = [:]
@@ -92,9 +93,8 @@ final class MacServerLibrary: ObservableObject {
 
     // MARK: - Lifecycle
 
-    /// Call once local file/Photos inventories are known. Never blocks on duration probes:
-    /// dedup runs against the saved catalog first, then the catalog refreshes in the background.
-    func start(library: MacLibrary) {
+    /// Browse server releases immediately. Saving and matching still wait for the local inventory.
+    func start(library: MacLibrary, localInventory: Task<Void, Never>) {
         guard self.library == nil else { return }
         self.library = library
         serverLog.info("Server library starting with \(self.catalog.items.count) catalog items")
@@ -102,12 +102,20 @@ final class MacServerLibrary: ObservableObject {
             .sink { [weak self] _, _ in self?.scheduleDedup() }
             .store(in: &subscriptions)
         catalog.$items.dropFirst()
-            .sink { [weak self] _ in self?.scheduleDedup() }
+            .sink { [weak self] incoming in
+                guard let self else { return }
+                // Published items arrive before their backing property changes. Use the delivered
+                // value so new releases appear even when local Photos lookups are still outstanding.
+                self.mixes = incoming.filter { $0.kind == .video || self.duplicates[$0.id] == nil }.map(Self.serverMix)
+                self.scheduleDedup()
+            }
             .store(in: &subscriptions)
         localCopies.$revision.dropFirst()
             .sink { [weak self] _ in self?.scheduleDedup() }
             .store(in: &subscriptions)
         initialDiscovery = Task {
+            await localInventory.value
+            localInventoryReady = true
             await dedup()
             startTransfer()
         }
@@ -241,6 +249,7 @@ final class MacServerLibrary: ObservableObject {
     // MARK: - Duplicate detection
 
     private func scheduleDedup() {
+        guard localInventoryReady else { return }
         scheduled?.cancel()
         scheduled = Task {
             try? await Task.sleep(for: .milliseconds(800))
@@ -291,6 +300,7 @@ final class MacServerLibrary: ObservableObject {
             guard !candidates.isEmpty else { continue }
             if await localCopies.verify(item, candidates: candidates) != nil { verified += 1 }
         }
+        guard catalog.items == items else { dedupAgain = true; return }
         if verified > 0 {
             publish(match(items, files: files, locals: locals), items: items)
         }

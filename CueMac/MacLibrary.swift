@@ -121,8 +121,6 @@ final class MacLibrary: ObservableObject {
     private var serverChanges: AnyCancellable?
     private var linkDownloadRefreshGeneration = 0
     private var fileScanGeneration = 0
-    private var hasLoadedPhotosInventory = false
-    private var hasLoadedFilesInventory = false
     /// Posters and 10 s hover frames for every mix; bounded by decoded size (~200 MB).
     private let thumbnails: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
@@ -292,18 +290,15 @@ final class MacLibrary: ObservableObject {
 
     func start() async {
         isLoading = true
-        if hasPhotosAccess { await loadPhotos() }
-        else { hasLoadedPhotosInventory = true }
-        await loadFiles()
-        startServerIfReady()
+        let localInventory = Task {
+            if hasPhotosAccess { await loadPhotos() }
+            await loadFiles()
+        }
+        MacServerLibrary.shared.start(library: self, localInventory: localInventory)
+        await localInventory.value
         isLoading = false
         MacMusicBackup.shared.start(library: self)
         await checkForMusic()
-    }
-
-    private func startServerIfReady() {
-        guard hasLoadedPhotosInventory, hasLoadedFilesInventory else { return }
-        MacServerLibrary.shared.start(library: self)
     }
 
     /// Cue Mixes and the Cue server are curated music (so is a local copy of a server mix);
@@ -410,8 +405,6 @@ final class MacLibrary: ObservableObject {
         for (mix, asset) in fetched { assets[mix.id] = asset }
         phAssets.merge(assets) { _, new in new }
         photoMixes = fetched.map(\.mix)
-        hasLoadedPhotosInventory = true
-        startServerIfReady()
         macLog.info("Loaded \(fetched.count) Photos mixes ≥ \(Int(Self.mixMinimum))s in \(Date().timeIntervalSince(started), format: .fixed(precision: 2))s")
     }
 
@@ -568,8 +561,6 @@ final class MacLibrary: ObservableObject {
         folders = added
         fileMixes = mixes.filter { !$0.isLinkDownload }
             + (linkGeneration == linkDownloadRefreshGeneration ? mixes.filter(\.isLinkDownload) : fileMixes.filter(\.isLinkDownload))
-        hasLoadedFilesInventory = true
-        startServerIfReady()
 
         // Probe new or changed files a few at a time, off the main actor.
         var updates: [String: [Double]] = [:]

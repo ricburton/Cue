@@ -46,16 +46,31 @@ struct YouTubeDownloadsView: View {
             }
 
             if let error = downloads.actionError {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                HStack(alignment: .firstTextBaseline) {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                    Spacer(minLength: 12)
+                    Button("Dismiss") { downloads.actionError = nil }
+                        .buttonStyle(.link)
+                }
             }
             if let issue = downloads.connectionIssue {
                 HStack {
-                    Label(issue, systemImage: "wifi.exclamationmark").font(.callout)
+                    Label(issue, systemImage: "exclamationmark.circle")
+                        .font(.callout).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button("Try Again") { Task { await downloads.refresh() } }
+                    Button(downloads.isReconnecting ? "Reconnecting…" : "Reconnect") {
+                        Task { await downloads.reconnect() }
+                    }
+                    .disabled(downloads.isReconnecting)
                 }
-            } else if downloads.isConnected && !downloads.backupConfigured {
+            } else if !downloads.isConnected {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Connecting to the download helper…").font(.callout)
+                }
+            } else if !downloads.backupConfigured {
                 Label("Server backup needs setup. Downloads will stay on this Mac until backup is available.", systemImage: "icloud.slash")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -100,7 +115,11 @@ struct YouTubeDownloadsView: View {
 
     private var submitLabel: String {
         if downloads.isSubmitting { return "Adding…" }
-        return DownloadQueuePresentation.looksLikePlaylist(link) ? "Download Playlist & Back Up" : "Download & Back Up"
+        let isPlaylist = DownloadQueuePresentation.looksLikePlaylist(link)
+        if downloads.isConnected && !downloads.backupConfigured {
+            return isPlaylist ? "Download Playlist" : "Download"
+        }
+        return isPlaylist ? "Download Playlist & Back Up" : "Download & Back Up"
     }
 
     private func submit() {
@@ -172,6 +191,7 @@ private struct YouTubeDownloadRow: View {
 
     private var symbol: String {
         if job.phase == "complete" { return "checkmark.icloud" }
+        if job.phase == "savedLocally" { return "checkmark.circle" }
         if job.isPlaylist { return "list.bullet.rectangle" }
         return job.isAudio ? "waveform" : "play.rectangle"
     }
@@ -196,10 +216,10 @@ private struct YouTubeDownloadRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            if job.isPlaylist, let fraction = job.playlistProgress {
+            if job.isPlaylist, let fraction = job.playlistProgress(backupConfigured: downloads.backupConfigured) {
                 ProgressView(value: fraction)
-                    .accessibilityLabel("Playlist backup progress")
-                    .accessibilityValue("\(job.playlistCompleted) of \(job.playlistTotal) backed up")
+                    .accessibilityLabel(downloads.backupConfigured ? "Playlist backup progress" : "Playlist download progress")
+                    .accessibilityValue(job.playlistSummary ?? "")
             } else if job.phase == "downloading", let fraction = job.progress, fraction.isFinite {
                 ProgressView(value: min(1, max(0, fraction)))
                     .accessibilityLabel("Download progress")
@@ -212,8 +232,8 @@ private struct YouTubeDownloadRow: View {
                     Button("Play", action: play)
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 }
-                if job.canRetry {
-                    Button(job.isPlaylist ? "Retry Playlist" : job.fileURL == nil ? "Retry Download" : "Retry Backup") {
+                if job.canRetry(backupConfigured: downloads.backupConfigured) {
+                    Button(job.phase == "savedLocally" ? "Back Up to Cue" : job.isPlaylist ? "Retry Playlist" : job.fileURL == nil ? "Retry Download" : "Retry Backup") {
                         Task { await downloads.retry(job) }
                     }
                 }

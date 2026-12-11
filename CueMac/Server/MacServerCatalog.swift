@@ -18,7 +18,7 @@ final class MacServerCatalog: ObservableObject {
     static let shared = MacServerCatalog()
 
     /// Same value as `CUE_CATALOG_URL` in Config/Shared.xcconfig (the Mac Info.plist is generated).
-    static let defaultEndpoint = URL(string: "https://cuemix.app/catalog.json")!
+    static let defaultEndpoint = URL(string: "https://cue-personal-library.robotics-news.workers.dev/cue/catalog.json")!
 
     static var endpoint: URL {
         if let value = Bundle.main.object(forInfoDictionaryKey: "CueCatalogURL") as? String,
@@ -89,9 +89,14 @@ final class MacServerCatalog: ObservableObject {
         do {
             var request = URLRequest(url: endpoint, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 30)
             request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("macos", forHTTPHeaderField: "X-Cue-Client")
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-                  data.count <= 10 * 1_024 * 1_024 else { throw CatalogValidationError.invalidCatalog }
+            guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard response.statusCode == 200 else {
+                throw NSError(domain: "Cue.Catalog", code: response.statusCode,
+                              userInfo: [NSLocalizedDescriptionKey: "The server returned HTTP \(response.statusCode)."])
+            }
+            guard data.count <= 10 * 1_024 * 1_024 else { throw CatalogValidationError.invalidCatalog }
             let catalog = try JSONDecoder().decode(MediaCatalog.self, from: data)
             try catalog.validate(allowLocalhost: false)
 
@@ -107,6 +112,7 @@ final class MacServerCatalog: ObservableObject {
             }
             // A mix the publisher removed stays listed only while it's playable from this Mac.
             let currentIDs = Set(catalog.items.map(\.id))
+            // Verified transfers discovered after launch are restored by reconcileSavedItems.
             let retained = items.filter { !currentIDs.contains($0.id) && isSaved($0) }
             updates = updates.filter { currentIDs.contains($0.key) }
             let merged = MediaCatalog(schemaVersion: 1, version: catalog.version, items: incoming + retained)
